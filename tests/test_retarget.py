@@ -165,3 +165,63 @@ def test_unmapped_chains_are_reported():
     verify_animations(session.retargeter, [(animation, session.target.skeleton, session.retarget_animation(animation)[0])], report)
     assert not report.within_tolerance
     assert "some target chains are unmapped" in report.to_string(1.0)
+
+
+def test_ik_puts_hands_and_feet_where_the_source_has_them():
+    """With IK on, the end of each limb sits at the source's offset from the shoulder or hip, scaled by limb length."""
+    session = make_session(enable_ik=True)
+    retargeter = session.retargeter
+    assert len(retargeter.ik_limbs) == 4
+    # as in the plugin, the two direction options are skipped with IK on
+    assert not any("now ends at" in message for message in session.messages)
+    squat = next(animation for animation in session.source.animations if animation.name == "Squat")
+    out = retargeter.retarget(squat.t, squat.r, squat.s)
+    assert np.isfinite(out["r"]).all()
+    for source_start, source_end, start, middle, end, ratio in retargeter.ik_limbs:
+        wanted = ratio * (out["source_pos"][:, source_end] - out["source_pos"][:, source_start])
+        got = out["pos"][:, end] - out["pos"][:, start]
+        limb = np.linalg.norm(retargeter.target_pose_pos[middle] - retargeter.target_pose_pos[start]) + np.linalg.norm(
+            retargeter.target_pose_pos[end] - retargeter.target_pose_pos[middle]
+        )
+        reachable = np.linalg.norm(wanted, axis=1) < limb * 0.999
+        assert reachable.sum() > 20
+        assert np.abs(got - wanted)[reachable].max() < 1e-3 * limb
+        # bone lengths are untouched
+        assert np.allclose(np.linalg.norm(out["pos"][:, middle] - out["pos"][:, start], axis=1), np.linalg.norm(retargeter.target_pose_pos[middle] - retargeter.target_pose_pos[start]))
+    # the locals reproduce the world positions
+    positions, _, _ = forward_kinematics(session.target.skeleton, out["r"], out["t"], out["s"])
+    assert np.allclose(positions, out["pos"], atol=1e-6)
+
+    # without IK the same limbs are off by a visible amount: beta's forearm / upper arm ratio differs from alpha's
+    plain = make_session().retargeter
+    out_fk = plain.retarget(squat.t, squat.r, squat.s)
+    worst = 0.0
+    for source_start, source_end, start, middle, end, ratio in retargeter.ik_limbs:
+        miss = out_fk["pos"][:, end] - out_fk["pos"][:, start] - ratio * (out_fk["source_pos"][:, source_end] - out_fk["source_pos"][:, source_start])
+        worst = max(worst, float(np.linalg.norm(miss, axis=1).max()))
+    assert worst > 0.5  # centimetres on beta (its thigh / shin ratio differs from alpha's)
+
+
+def test_root_motion_is_generated_from_the_pelvis():
+    """beta has no root bone, alpha has one: alpha's root follows its pelvis along the ground."""
+    session = make_session(source="gamma.bvh", target="alpha.glb")
+    retargeter = session.retargeter
+    assert retargeter.generated_root == session.target.skeleton.index("root")
+    assert any("root motion is generated from the pelvis" in message for message in session.messages)
+    walk = session.source.animations[0]
+    out = retargeter.retarget(walk.t, walk.r, walk.s)
+    root = out["pos"][:, retargeter.generated_root]
+    pelvis = out["pos"][:, retargeter.target_pelvis]
+    assert np.abs(root[:, 2]).max() > 0.5  # the walk travels
+    assert np.allclose(root[:, [0, 2]], pelvis[:, [0, 2]] - retargeter.target_pose_pos[retargeter.target_pelvis][[0, 2]], atol=1e-9)
+    assert np.allclose(root[:, 1], 0.0, atol=1e-9)
+
+
+def test_ik_helper_bones_are_pinned():
+    session = make_session(source="gamma.bvh", target="alpha.glb")
+    target = session.target.skeleton
+    assert sorted(target.names[bone] for bone, _ in session.retargeter.pins) == ["ik_foot_l", "ik_foot_r"]
+    walk = session.source.animations[0]
+    out = session.retargeter.retarget(walk.t, walk.r, walk.s)
+    positions, _, _ = forward_kinematics(target, out["r"], out["t"], out["s"])
+    assert np.allclose(positions[:, target.index("ik_foot_l")], positions[:, target.index("foot_l")], atol=1e-9)

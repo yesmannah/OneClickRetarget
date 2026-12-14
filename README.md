@@ -6,7 +6,7 @@ It is a from-scratch port of the Unreal Engine plugin [One Click Retarget](https
 
 ![The One Click Retarget window: the source character on the left plays an animation and the target on the right follows it](docs/preview.png)
 
-Bipeds only. glTF / GLB and BVH are read and written directly; FBX goes through Blender (see [File formats](#file-formats)).
+Every option of the plugin that makes sense outside Unreal is here under the same name. Bipeds only. glTF / GLB and BVH are read and written directly; FBX goes through Blender (see [File formats](#file-formats)).
 
 ## Running it
 
@@ -36,6 +36,7 @@ To try it straight away, load `samples/alpha.glb` as the source and `samples/bet
 About the preview:
 
 - Left drag orbits, right drag pans, the wheel zooms, a double click resets the view.
+- `Source Transform`, `Target Transform`: move, rotate or scale the two characters in the preview. This does not affect the saved animations. (Location is in source character heights, rotation in degrees.)
 - `Stay in Place` keeps animations that walk away in view. It does not affect the saved animations.
 - `Bones` draws the skeletons as lines (source orange, target blue). Characters without a mesh (BVH) are always drawn this way.
 - `Mesh` shows or hides the meshes (glTF and FBX characters).
@@ -64,9 +65,11 @@ An end bone (hand, foot, chest, head) has to be below its start bone in the hier
 | --- | --- | --- |
 | Use T Pose | off | Off: the source keeps its reference pose and the target is matched to it. On: both characters are put into a T-pose (arms straight out, legs straight down) before retargeting |
 | Exact Bone Alignment | on | For chains with the same number of bones, align every bone to its source bone and copy rotations one to one |
-| Match Chain Bone Counts | on | When the same chain has a short extra bone at its end on one side only (an arm that ends at a hand tip, tail at most 25% of the chain length), cut the longer chain so the bone counts match |
-| Match Bone Directions Per Frame | on | In every frame, turn the bones of those chains until they point exactly like the source. Needed when the source animation has translation or scale keys on bones, and for a single target bone that stands for several source bones |
+| Match Chain Bone Counts | on | When the same chain has a short extra bone at its end on one side only (an arm that ends at a hand tip, tail at most 25% of the chain length), cut the longer chain so the bone counts match. Skipped when `Enable IK` is on |
+| Match Bone Directions Per Frame | on | In every frame, turn the bones of those chains until they point exactly like the source. Needed when the source animation has translation or scale keys on bones, and for a single target bone that stands for several source bones. Skipped when `Enable IK` is on |
+| Enable IK | off | IK pass that matches hand and foot positions. Bone directions match less well when on |
 | Key All Bones | on | Write keys for bones that do not move too |
+| Overwrite Existing | on | Replace the results of an earlier run. Off: existing files are kept and the new ones get a number (`Walk_RTG_1.glb`) |
 | Verify | on | Read the exported files back and measure the error |
 | Samples Per Animation | 12 | Number of poses compared per animation |
 | Tolerance Degrees | 1.0 | Anything above this angle is marked FAIL |
@@ -120,12 +123,15 @@ Sample characters from `samples/` (made by `tools/make_sample_rigs.py`), all fou
 | alpha → beta, Match Bone Directions Per Frame off | GLB | 17 + 2 | **6.602 deg, FAIL** (left arm: the `Stretch` animation moves the forearm bone; neck 3.9 deg: one target neck bone for two source bones) |
 | alpha → beta, Match Chain Bone Counts off | GLB | 7 bone by bone + 12 ends | 0.007 deg (the ten finger chains can no longer be compared bone by bone) |
 | alpha → Blender human meta-rig (159 bones), head picked by hand | FBX | 7 bone by bone + 3 ends | 0.004 deg |
+| alpha → beta, Enable IK on | GLB | 7 bone by bone + 12 ends | **14.058 deg, FAIL** on bone directions (left arm 14.1, legs 4.2, neck 3.9, right arm 0.8). This is what IK trades away |
 
 - alpha: A-pose, metres, Unreal style names, root bone, 5 spine bones, 2 neck bones, fingers.
 - beta: T-pose, centimetres, different names, no root bone, 3 spine bones, 1 neck bone, fingers with an extra tip bone.
 - gamma: BVH, meaningless bone names (`node_07`), 4 spine bones, no fingers.
 
 Checked independently in Blender 3.6: the source and the exported GLB and FBX files were imported, Blender evaluated both animations, and the world space directions of nine matching bone pairs (arms, legs, foot, neck, finger, clavicle) were compared on every frame of `Walk`, `Squat` and `Stretch`. Largest difference: 0.0000 deg. The pelvis travelled 150.09 cm for a 1.4 m walk, which is the leg length ratio of the two characters (1.072).
+
+What `Enable IK` buys on the same pair: without IK, hands and feet end up as far as 3.4 cm (`Squat`), 2.0 cm (`Walk`), 1.9 cm (`Stretch`) and 0.2 cm (`Wave`) from where the source has them, measured from the shoulder or hip and scaled by limb length (beta is about 188 cm tall). With IK on they are on the spot whenever the limb can reach it. The 14 degrees on the left arm come from `Stretch`, which moves the forearm bone itself; the hand follows that, so the arm has to bend differently.
 
 What was **not** tested: real production characters. The samples are synthetic, and the Blender meta-rig is the only skeleton here that was not made for this program. On that one, automatic detection found the pelvis, spine, clavicles, arms and legs, but took the `face` bone for the head (no bone in it is called "head") and found no fingers (they hang off palm bones, not off the hand). The head was fixed by picking it by hand. The Unreal mannequins have not been tried in this program.
 
@@ -134,7 +140,7 @@ What was **not** tested: real production characters. The samples are synthetic, 
 - **Chains with the same number of bones** (most arms, legs and fingers) match the source bone directions to within a few thousandths of a degree.
 - **Chains with different bone counts** (a spine of 3 vs. 5 bones) take the source rotation at the same relative position along the chain. The first and the last bone rotate exactly like the source, so chest and head point the same way, but the curve of the spine in between can differ.
 - When **the target chain is a single bone and the source chain has several** (two neck bones onto one), and the chain that follows (the head) exists on both sides, the direction from "neck start" to "head start" is matched to the source in every frame.
-- If the characters have **different proportions**, the absolute positions of hands and feet differ even when the directions match. A character with shorter arms reaches less far in the same pose, and feet can slide or float a little. There is no IK in this version (see below).
+- If the characters have **different proportions**, the absolute positions of hands and feet differ even when the directions match. A character with shorter arms reaches less far in the same pose. Turn on `Enable IK` if hand and foot positions matter more.
 - Pelvis height and travel distance are scaled by the ratio of the leg lengths.
 - Parts the source does not have stay `Unmapped` and keep their pose.
 - Skeletons that are not shaped like a biped (quadrupeds, creatures), or that carry large extra bone branches such as wings or tails, can fail the automatic setup or be detected wrongly. Check the preview, and pick the bones by hand if needed.
@@ -145,26 +151,26 @@ What was **not** tested: real production characters. The samples are synthetic, 
 | | Unreal plugin | This program |
 | --- | --- | --- |
 | Retarget math | The engine's IK Retargeter (FK chains op, pelvis op, root motion op) | Written from scratch: world space rotation transfer relative to the aligned retarget poses. Results are close to, but not identical with, the plugin's |
-| IK (hand and foot positions) | Optional `Enable IK` | **Not available.** Directions match, positions depend on proportions |
+| IK (hand and foot positions) | `Enable IK` runs the engine's full body IK: goals at hands and feet, and the solver may also move the spine and clavicles to reach them | `Enable IK` is a two-bone solver per arm and leg. The goal is placed the way the engine places it (the source's offset from the start of the limb, scaled by limb length); upper and lower limb are turned to reach it, the knee or elbow keeps its bending plane, the hand or foot keeps its orientation. **The spine and clavicles are not pulled along**, so a goal out of reach stays out of reach. A full body solver like the engine's was not rebuilt |
 | Known skeletons | The engine recognises UE mannequins, Mixamo and others by name first; the hierarchy search is the fallback | Only the hierarchy search (ported from the plugin), plus one addition: a bone named `toe` / `ball` wins over a heel helper bone |
 | Pose alignment of chains with different bone counts | The engine's auto-align | Each target bone is lined up with the source bone at the same place along the chain |
 | Per-frame direction pass | A second pass over the exported animation; the preview does not show it | Part of the transfer itself, so the preview and the export are the same |
 | Pelvis translation | Scaled by the engine's pelvis op | Scaled by leg length (thigh + shin) |
-| Root motion | Root motion op; can generate root motion from the pelvis when the source has no root bone | A root bone above the pelvis follows the source's root bone. When the source has none, the target's root stays still and the pelvis carries the movement |
-| IK helper bones (`ik_foot_l`, ...) | Pinned to the bones they shadow | Left in their reference pose |
+| Root motion | Root motion op; generates root motion from the pelvis when the source has no root bone | Same behaviour, own code: a root bone above the pelvis follows the source's root bone; when the source has none, the target's root follows its pelvis along the ground and turns with it |
+| IK helper bones (`ik_foot_l`, ...) | Pinned to the bones the engine's template lists | Pinned by name: a bone called `ik_X` follows the bone called `X` (`ik_hand_gun` follows `hand_r`) |
 | Feet kept flat by the engine's templates | For known skeletons | Not available; feet are aligned to the source like any other bone |
 | Curves, morph targets, montages, notifies | Carried over by the engine | Bone animation only |
 | Verification | On the exported animation assets | On the exported files after reading them back |
 | File formats | Unreal assets | glTF, GLB, BVH; FBX through Blender |
-| Viewport transforms for the two characters | `Source Transform` / `Target Transform` | Fixed side by side placement; orbit camera |
-| Output options | Overwrite Existing, Keep Retarget Assets, Save Assets, Include Referenced Assets | Not applicable; existing files are replaced |
+| Viewport transforms for the two characters | `Source Transform` / `Target Transform` | The same, plus an orbit camera |
+| Output options | Overwrite Existing, Keep Retarget Assets, Save Assets, Include Referenced Assets | Overwrite Existing works the same. The other three are about Unreal assets (the generated IK Rig / Retargeter assets, saving packages, montages that reference sequences) and have nothing to act on here: there are no such assets, and files are always written to disk |
 
 ## Command line
 
 The same job without the window:
 
 ```
-python -m oneclickretarget SOURCE TARGET -o OUTPUT_FOLDER [--format glb|bvh|fbx] [--animations Walk Wave] [--prefix P] [--suffix S]
+python -m oneclickretarget SOURCE TARGET -o OUTPUT_FOLDER [--format glb|bvh|fbx] [--animations Walk Wave] [--prefix P] [--suffix S] [--ik] [--t-pose] [--no-overwrite]
 python -m oneclickretarget SOURCE TARGET --info
 python -m oneclickretarget SOURCE TARGET -o OUT --target-bones head=spine.006 left_foot=toe.L right_foot=toe.R
 python -m oneclickretarget --help
@@ -191,7 +197,7 @@ print(report.to_string(session.options.tolerance_degrees))
 2. The pelvis, spine, neck, head, clavicles, arms and legs of each character are found from the shape of its bone hierarchy (which bone has a branch rising up and two hanging down, which branches reach far out to the side, and so on), or built from the bones picked by hand. Fingers are found by name (thumb / index / middle / ring / pinky) below the hand.
 3. Chains are mapped by **exact name only**: `LeftArm` to `LeftArm`.
 4. The target's retarget pose is turned until every mapped chain points like the source's. This is where the difference between an A-pose and a T-pose disappears.
-5. For every frame, each source bone's world space rotation since its retarget pose is applied to the matching target bone. Chains with equal bone counts copy bone by bone; others take the rotation at the same relative position along the chain. The pelvis moves like the source's, scaled by leg length.
+5. For every frame, each source bone's world space rotation since its retarget pose is applied to the matching target bone. Chains with equal bone counts copy bone by bone; others take the rotation at the same relative position along the chain. The pelvis moves like the source's, scaled by leg length. With `Enable IK`, arms and legs are then solved onto their goals.
 6. The result is written, read back, and the difference in bone directions between source and result is measured.
 
 Code map: `characterizer.py` (step 2), `retarget.py` (steps 3 to 5), `verify.py` (step 6), `io_gltf.py` / `io_bvh.py` / `io_fbx.py` (files), `session.py` (the whole job), `app.py` and `viewport.py` (window), `cli.py` (command line).
@@ -200,7 +206,7 @@ Code map: `characterizer.py` (step 2), `retarget.py` (steps 3 to 5), `verify.py`
 
 ```
 .venv\Scripts\pip install -r requirements-dev.txt
-.venv\Scripts\python -m pytest tests                  (43 tests: math, detection, pose alignment, transfer, error metric, files, window)
+.venv\Scripts\python -m pytest tests                  (48 tests: math, detection, pose alignment, transfer, IK, root motion, error metric, files, window)
 .venv\Scripts\python tools\make_sample_rigs.py        (regenerates samples/)
 .venv\Scripts\python -m PyInstaller --noconfirm --windowed --name OneClickRetarget --exclude-module tkinter run.py
 ```

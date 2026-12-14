@@ -27,6 +27,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-exact-alignment", action="store_true")
     parser.add_argument("--no-match-bone-counts", action="store_true")
     parser.add_argument("--no-direction-pass", action="store_true")
+    parser.add_argument("--ik", action="store_true", help="match hand and foot positions (bone directions match less exactly)")
+    parser.add_argument("--no-overwrite", action="store_true", help="keep existing files and write numbered copies instead")
+    parser.add_argument("--no-key-all-bones", action="store_true", help="write keys only for bones that move")
     parser.add_argument("--no-verify", action="store_true")
     parser.add_argument("--samples", type=int, default=12, help="poses compared per animation")
     parser.add_argument("--tolerance", type=float, default=1.0, help="degrees above which a chain is marked FAIL")
@@ -58,6 +61,9 @@ def main(argv: list[str] | None = None) -> int:
     options.exact_bone_alignment = not args.no_exact_alignment
     options.match_chain_bone_counts = not args.no_match_bone_counts
     options.match_bone_directions_per_frame = not args.no_direction_pass
+    options.enable_ik = args.ik
+    options.overwrite_existing = not args.no_overwrite
+    options.key_all_bones = not args.no_key_all_bones
     options.verify = not args.no_verify
     options.samples_per_animation = args.samples
     options.tolerance_degrees = args.tolerance

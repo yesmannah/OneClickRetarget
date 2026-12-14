@@ -182,7 +182,7 @@ class Session:
             result, correction = self.retarget_animation(animation, options.prefix + animation.name + options.suffix)
             largest = max(largest, correction)
             try:
-                path = export_animation(self.target, result, folder, write_format, options.key_all_bones)
+                path = export_animation(self.target, result, folder, write_format, options.key_all_bones, options.overwrite_existing)
             except Exception as error:
                 report.messages.append(f"ERROR: '{animation.name}' could not be written: {error}")
                 continue

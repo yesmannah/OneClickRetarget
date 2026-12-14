@@ -86,3 +86,21 @@ def test_export_from_the_window(window, tmp_path, monkeypatch):
     log = window.log.toPlainText()
     assert "VERDICT: every measured chain follows the source within the tolerance." in log
     assert "Exported 4 animations" in window.status.text()
+
+
+def test_preview_transform_and_ik_option(window):
+    spins = window.transform_spins[1]
+    spins[0].setValue(0.5)   # location X
+    spins[4].setValue(90.0)  # rotation Y
+    spins[6].setValue(2.0)   # scale
+    actor = window.viewport.actors[1]
+    assert list(actor.user_location) == [0.5, 0.0, 0.0] and actor.user_rotation[1] == 90.0 and actor.user_scale == 2.0
+    model = window.viewport._model_matrix(actor)
+    assert model[0, 3] == pytest.approx(actor.offset_x + 0.5, abs=0.5)  # moved, give or take Stay in Place
+    spins[0].setValue(0.0); spins[4].setValue(0.0); spins[6].setValue(1.0)
+
+    window.option_boxes["enable_ik"].setChecked(True)
+    assert window.session.options.enable_ik and len(window.session.retargeter.ik_limbs) == 4
+    window.option_boxes["enable_ik"].setChecked(False)
+    assert not window.session.retargeter.ik_limbs
+    assert window.option_boxes["overwrite_existing"].isChecked()

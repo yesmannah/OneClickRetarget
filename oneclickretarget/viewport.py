@@ -17,6 +17,7 @@ from PySide6.QtCore import QPoint, Qt  # noqa: E402
 from PySide6.QtGui import QSurfaceFormat  # noqa: E402
 from PySide6.QtOpenGLWidgets import QOpenGLWidget  # noqa: E402
 
+from .mathutil import qfrom_euler, qto_matrix  # noqa: E402
 from .skeleton import Character, global_matrices  # noqa: E402
 
 SOURCE_COLOUR = (1.0, 0.55, 0.1)
@@ -135,7 +136,12 @@ class Actor:
     colour: tuple[float, float, float] = SOURCE_COLOUR
     mesh_colour: tuple[float, float, float] = SOURCE_MESH_COLOUR
     offset_x: float = 0.0
+    centre_x: float = 0.0
     scale: float = 1.0
+    # "Source Transform" / "Target Transform": moves, turns and scales the character in the preview only
+    user_location: np.ndarray = field(default_factory=lambda: np.zeros(3))
+    user_rotation: np.ndarray = field(default_factory=lambda: np.zeros(3))  # degrees around X, Y, Z
+    user_scale: float = 1.0
     rest_pelvis: np.ndarray = field(default_factory=lambda: np.zeros(3))
     pelvis_bone: int = -1
     # current pose, in world space
@@ -177,10 +183,18 @@ class Viewport(QOpenGLWidget):
         actor.skinned = []
         self.update()
 
-    def set_layout(self, slot: int, scale: float, offset_x: float, pelvis_bone: int, rest_pelvis: np.ndarray) -> None:
+    def set_user_transform(self, slot: int, location, rotation, scale: float) -> None:
+        actor = self.actors[slot]
+        actor.user_location = np.asarray(location, dtype=np.float64)
+        actor.user_rotation = np.asarray(rotation, dtype=np.float64)
+        actor.user_scale = float(scale)
+        self.update()
+
+    def set_layout(self, slot: int, scale: float, offset_x: float, centre_x: float, pelvis_bone: int, rest_pelvis: np.ndarray) -> None:
         actor = self.actors[slot]
         actor.scale = scale
         actor.offset_x = offset_x
+        actor.centre_x = centre_x
         actor.pelvis_bone = pelvis_bone
         actor.rest_pelvis = np.asarray(rest_pelvis, dtype=np.float64)
 
@@ -270,14 +284,17 @@ class Viewport(QOpenGLWidget):
         return result
 
     def _model_matrix(self, actor: Actor) -> np.ndarray:
-        model = np.eye(4)
-        model[0, 0] = model[1, 1] = model[2, 2] = actor.scale
-        shift = np.zeros(3)
+        # the character is first brought to stand on the origin, then turned and scaled, then put in its place
+        shift = np.array([-actor.centre_x, 0.0, 0.0])
         if self.stay_in_place and actor.pos is not None and actor.pelvis_bone >= 0:
             travelled = actor.pos[actor.pelvis_bone] - actor.rest_pelvis
-            shift = -np.array([travelled[0], 0.0, travelled[2]])
-        model[:3, 3] = actor.scale * shift + np.array([actor.offset_x, 0.0, 0.0])
-        return model
+            shift = shift - np.array([travelled[0], 0.0, travelled[2]])
+        to_origin = np.eye(4)
+        to_origin[:3, 3] = shift
+        turn = np.eye(4)
+        turn[:3, :3] = qto_matrix(qfrom_euler(actor.user_rotation[[1, 0, 2]], "YXZ")) * (actor.scale * actor.user_scale)
+        turn[:3, 3] = np.array([actor.offset_x, 0.0, 0.0]) + actor.user_location
+        return turn @ to_origin
 
     def paintGL(self) -> None:
         if not self._ready:

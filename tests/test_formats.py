@@ -112,3 +112,18 @@ def test_add_animation_file():
 def test_safe_file_name():
     assert safe_file_name('Armature|Walk: "fast"') == "Armature_Walk_ _fast_"
     assert safe_file_name("...") == "animation"
+
+
+def test_overwrite_existing_off_writes_numbered_copies(tmp_path):
+    session = Session()
+    session.source = load_character(sample("alpha.glb"))
+    session.target = load_character(sample("beta.glb"))
+    session.options.overwrite_existing = False
+    walk = session.source.animations[:1]
+    for _ in range(3):
+        report = session.export(walk, str(tmp_path))
+        assert report.success and report.within_tolerance
+    assert sorted(os.listdir(tmp_path)) == ["Walk_RTG.glb", "Walk_RTG_1.glb", "Walk_RTG_2.glb"]
+    session.options.overwrite_existing = True
+    session.export(walk, str(tmp_path))
+    assert len(os.listdir(tmp_path)) == 3

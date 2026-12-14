@@ -37,6 +37,8 @@ class Options:
     exact_bone_alignment: bool = True
     match_chain_bone_counts: bool = True
     match_bone_directions_per_frame: bool = True
+    enable_ik: bool = False
+    overwrite_existing: bool = True
     key_all_bones: bool = True
     verify: bool = True
     samples_per_animation: int = 12
@@ -119,7 +121,8 @@ class Retargeter:
         self.source_pose_r = source.ref_r.copy()
         self.target_pose_r = target.ref_r.copy()
 
-        if self.options.exact_bone_alignment and self.options.match_chain_bone_counts:
+        # with IK on, the chains keep their full length: the IK goals sit at their ends
+        if self.options.exact_bone_alignment and self.options.match_chain_bone_counts and not self.options.enable_ik:
             self._match_chain_bone_counts()
         self._map_chains()
         if not self.pairs:
@@ -330,8 +333,47 @@ class Retargeter:
 
         # root motion: a "Root" chain is the bone above the pelvis
         self.root_pair = next((pair for pair in self.pairs if pair.name == "Root"), None)
+        self.generated_root = -1
         if self.root_pair is None and "Root" in self.target_chains:
-            self.note("The source has no root bone above the pelvis: the target's root bone stays still and the pelvis carries all movement.")
+            # the source has no dedicated root bone, so root motion is derived from the retargeted pelvis:
+            # the root follows the pelvis along the ground and turns with it
+            self.generated_root = self.target_chains["Root"][0]
+            if "Root" in self.unmapped_target_chains:
+                self.unmapped_target_chains.remove("Root")
+            self.note("Source has no root bone above the pelvis: root motion is generated from the pelvis.")
+
+        # IK: arms and legs as two-bone limbs (start, middle, end), the goal sitting at the end bone
+        self.ik_limbs: list[tuple[int, int, int, int, int, float]] = []
+        if self.options.enable_ik:
+            for pair in self.pairs:
+                if pair.name not in ("LeftArm", "RightArm", "LeftLeg", "RightLeg"):
+                    continue
+                if len(pair.source_bones) < 3 or len(pair.target_bones) < 3:
+                    self.warn(f"Chain '{pair.name}' has fewer than 3 bones on one side: no IK for it.")
+                    continue
+                source_length = float(_chain_lengths(self.source_pose_pos, pair.source_bones[:3]).sum())
+                target_length = float(_chain_lengths(self.target_pose_pos, pair.target_bones[:3]).sum())
+                if source_length <= 1e-9 or target_length <= 1e-9:
+                    continue
+                self.ik_limbs.append((pair.source_bones[0], pair.source_bones[2], *pair.target_bones[:3], target_length / source_length))
+            self.note(
+                f"IK is on for {len(self.ik_limbs)} limbs: hands and feet are placed where the source has them, measured from the shoulder "
+                "or hip and scaled by limb length. Bone directions match less exactly."
+            )
+
+        # IK helper bones (ik_foot_l, ik_hand_r, ...) stay glued to the bones they shadow
+        self.pins: list[tuple[int, int]] = []
+        target = self.target
+        for bone, name in enumerate(target.names):
+            lower = name.lower()
+            if not lower.startswith("ik_"):
+                continue
+            shadowed = {"ik_hand_gun": "hand_r"}.get(lower, lower[3:])
+            other = next((index for index, other_name in enumerate(target.names) if other_name.lower() == shadowed), -1)
+            if other >= 0 and other != bone:
+                self.pins.append((bone, other))
+        if self.pins:
+            self.note(f"{len(self.pins)} IK helper bones are pinned to the bones they shadow: " + ", ".join(target.names[bone] for bone, _ in self.pins) + ".")
 
     @staticmethod
     def _leg_length(chains: dict[str, list[int]], positions: np.ndarray) -> float:
@@ -406,7 +448,8 @@ class Retargeter:
         # remaining angle so each one points exactly like its source stretch. Bones further down keep the world
         # orientation they were given, so nothing else moves.
         largest_correction = 0.0
-        if self.options.exact_bone_alignment and self.options.match_bone_directions_per_frame:
+        # with IK on, the user chose hand and foot positions over bone directions: do not undo that
+        if self.options.exact_bone_alignment and self.options.match_bone_directions_per_frame and not self.options.enable_ik:
             for pair in self.pairs:
                 if not (pair.one_to_one or pair.bridged):
                     continue
@@ -425,7 +468,59 @@ class Retargeter:
                     wanted_rot[bone] = np.where(apply[:, None], corrected, wanted_rot[bone])
                     largest_correction = max(largest_correction, float(degrees[apply].max()))
 
-        # walk down the target skeleton and turn the wanted world transforms into local ones
+        out_t, out_r, out_s, pos, rot = self._solve(frames, wanted_rot, wanted_pos)
+
+        if self.generated_root >= 0:
+            # root motion from the pelvis: follow it along the ground, turn with it around the vertical axis
+            root = self.generated_root
+            travel = pos[:, self.target_pelvis] - self.target_pose_pos[self.target_pelvis]
+            travel[:, 1] = 0.0
+            wanted_pos[root] = self.target_pose_pos[root] + travel
+            turn = qmul(rot[:, self.target_pelvis], qinv(self.target_pose_rot[self.target_pelvis]))
+            yaw = qnormalize(np.stack([np.zeros(frames), turn[:, 1], np.zeros(frames), turn[:, 3]], axis=1))
+            wanted_rot[root] = qmul(yaw, self.target_pose_rot[root])
+            out_t, out_r, out_s, pos, rot = self._solve(frames, wanted_rot, wanted_pos)
+
+        if self.ik_limbs:
+            for source_start, source_end, start, middle, end, ratio in self.ik_limbs:
+                goal = pos[:, start] + ratio * (source_pos[:, source_end] - source_pos[:, source_start])
+                new_start, new_middle = _two_bone_ik(pos[:, start], pos[:, middle], pos[:, end], rot[:, start], rot[:, middle], goal)
+                wanted_rot[start] = new_start
+                wanted_rot[middle] = new_middle
+                wanted_rot[end] = rot[:, end].copy()  # the hand or foot keeps the orientation the transfer gave it
+            out_t, out_r, out_s, pos, rot = self._solve(frames, wanted_rot, wanted_pos)
+
+        if self.pins:
+            for bone, shadowed in self.pins:
+                wanted_rot[bone] = rot[:, shadowed].copy()
+                wanted_pos[bone] = pos[:, shadowed].copy()
+            out_t, out_r, out_s, pos, rot = self._solve(frames, wanted_rot, wanted_pos)
+
+        # keep neighbouring keys on the same side of the quaternion sphere so interpolation does not flip
+        if frames > 1:
+            dots = np.sum(out_r[1:] * out_r[:-1], axis=-1)
+            signs = np.cumprod(np.where(dots < 0.0, -1.0, 1.0), axis=0)
+            out_r[1:] *= signs[..., None]
+
+        return {
+            "t": out_t,
+            "r": out_r,
+            "s": out_s,
+            "pos": pos,
+            "rot": rot,
+            "source_pos": source_pos,
+            "source_rot": source_rot,
+            "source_scale": source_scale,
+            "largest_correction": np.float64(largest_correction),
+        }
+
+    def _solve(self, frames: int, wanted_rot: dict[int, np.ndarray], wanted_pos: dict[int, np.ndarray]):
+        """Walks down the target skeleton and turns the wanted world transforms into local ones.
+
+        Bones without a wanted transform keep their local retarget pose and follow their parent.
+        Returns local t, r, s and global pos, rot.
+        """
+        target = self.target
         out_r = np.broadcast_to(self.target_pose_r, (frames, target.num_bones, 4)).copy()
         out_t = np.broadcast_to(target.ref_t, (frames, target.num_bones, 3)).copy()
         out_s = np.broadcast_to(target.ref_s, (frames, target.num_bones, 3)).copy()
@@ -451,25 +546,44 @@ class Retargeter:
                 out_t[:, bone] = qrot(qinv(parent_rot), wanted_pos[bone] - parent_pos) / np.where(np.abs(parent_scale) > 1e-12, parent_scale, 1.0)
             else:
                 pos[:, bone] = parent_pos + qrot(parent_rot, parent_scale * out_t[:, bone])
-
-        # keep neighbouring keys on the same side of the quaternion sphere so interpolation does not flip
-        if frames > 1:
-            dots = np.sum(out_r[1:] * out_r[:-1], axis=-1)
-            signs = np.cumprod(np.where(dots < 0.0, -1.0, 1.0), axis=0)
-            out_r[1:] *= signs[..., None]
-
-        return {
-            "t": out_t,
-            "r": out_r,
-            "s": out_s,
-            "pos": pos,
-            "rot": rot,
-            "source_pos": source_pos,
-            "source_rot": source_rot,
-            "source_scale": source_scale,
-            "largest_correction": np.float64(largest_correction),
-        }
+        return out_t, out_r, out_s, pos, rot
 
     def retarget_pose_locals(self) -> tuple[np.ndarray, np.ndarray]:
         """Local rotations of (source, target) standing in their retarget poses."""
         return self.source_pose_r, self.target_pose_r
+
+
+def _two_bone_ik(
+    start: np.ndarray, middle: np.ndarray, end: np.ndarray, start_rot: np.ndarray, middle_rot: np.ndarray, goal: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Moves the end of a two-bone limb onto a goal. All arguments are per frame, in world space.
+
+    The elbow or knee keeps bending in the plane the transfer left it in: first the middle joint opens or closes
+    until the limb is as long as the goal is far, then the whole limb swings onto the goal.
+    Returns the new world rotations of the start and the middle bone.
+    """
+    upper = middle - start
+    lower = end - middle
+    a = np.linalg.norm(upper, axis=-1)
+    b = np.linalg.norm(lower, axis=-1)
+    to_goal = goal - start
+    reach = np.linalg.norm(to_goal, axis=-1)
+    # never fully straight and never folded flat: both make the bend direction undefined
+    distance = np.clip(reach, np.abs(a - b) + 1e-4 * (a + b), (a + b) * 0.9999)
+
+    upper_dir, _ = normalize(-upper)
+    lower_dir, _ = normalize(lower)
+    current = np.arccos(np.clip(np.sum(upper_dir * lower_dir, axis=-1), -1.0, 1.0))
+    wanted = np.arccos(np.clip((a * a + b * b - distance * distance) / np.where(a * b > 1e-12, 2.0 * a * b, 1.0), -1.0, 1.0))
+    axis, has_axis = normalize(np.cross(upper_dir, lower_dir), 1e-6)
+    # a perfectly straight limb has no bend plane: pick any axis square to it
+    fallback, _ = normalize(np.cross(upper_dir, np.where(np.abs(upper_dir[..., 0:1]) < 0.9, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0])))
+    axis = np.where(has_axis[..., None], axis, fallback)
+    half = (wanted - current) * 0.5
+    bend = np.concatenate([axis * np.sin(half)[..., None], np.cos(half)[..., None]], axis=-1)
+
+    new_end = middle + qrot(bend, lower)
+    old_dir, _ = normalize(new_end - start)
+    goal_dir, goal_ok = normalize(to_goal)
+    swing = np.where(goal_ok[..., None], qbetween(old_dir, np.where(goal_ok[..., None], goal_dir, old_dir)), [0.0, 0.0, 0.0, 1.0])
+    return qnormalize(qmul(swing, start_rot)), qnormalize(qmul(swing, qmul(bend, middle_rot)))

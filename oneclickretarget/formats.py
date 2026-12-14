@@ -58,11 +58,21 @@ def safe_file_name(name: str) -> str:
     return cleaned or "animation"
 
 
-def export_animation(character: Character, animation: Animation, folder: str, write_format: str, key_all_bones: bool = True) -> str:
-    """Writes the character with one animation into folder, named after the animation. Returns the file path."""
+def export_animation(
+    character: Character, animation: Animation, folder: str, write_format: str, key_all_bones: bool = True, overwrite: bool = True
+) -> str:
+    """Writes the character with one animation into folder, named after the animation. Returns the file path.
+
+    With overwrite off, an existing file is kept and the new one gets a number: Walk_RTG_1.glb, Walk_RTG_2.glb, ...
+    """
     if write_format not in WRITE_FORMATS:
         raise FormatError(f"unknown output format '{write_format}'")
-    path = os.path.join(folder, safe_file_name(animation.name) + "." + write_format)
+    base = os.path.join(folder, safe_file_name(animation.name))
+    path = base + "." + write_format
+    counter = 1
+    while not overwrite and os.path.exists(path):
+        path = f"{base}_{counter}.{write_format}"
+        counter += 1
     if write_format == "glb":
         export_gltf(character, [animation], path, key_all_bones)
     elif write_format == "bvh":

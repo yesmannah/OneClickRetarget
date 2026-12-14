@@ -153,7 +153,7 @@ class ExportDialog(QDialog):
             self.format_combo.addItem({"glb": "glTF binary (.glb)", "bvh": "BVH (.bvh)", "fbx": "FBX (.fbx, written through Blender)"}[name], name)
         self.format_combo.setCurrentIndex(WRITE_FORMATS.index(write_format))
         form.addRow("Format", self.format_combo)
-        hint = QLabel("One file per animation, named Prefix + animation name + Suffix. Existing files are replaced.")
+        hint = QLabel("One file per animation, named Prefix + animation name + Suffix. Whether existing files are replaced is the 'Overwrite Existing' option.")
         hint.setWordWrap(True)
         form.addRow(hint)
         buttons = QDialogButtonBox()
@@ -229,7 +229,9 @@ class MainWindow(QMainWindow):
             ("exact_bone_alignment", "Exact Bone Alignment", "For chains with the same number of bones, align every bone to its source bone and copy rotations one to one."),
             ("match_chain_bone_counts", "Match Chain Bone Counts", "When a chain has a short extra bone at its end on one side only, cut the longer chain so the bone counts match."),
             ("match_bone_directions_per_frame", "Match Bone Directions Per Frame", "Turn the bones of matching chains, frame by frame, until they point exactly like the source."),
+            ("enable_ik", "Enable IK", "IK pass that matches hand and foot positions. Bone directions match slightly less well when on. Match Chain Bone Counts and Match Bone Directions Per Frame are skipped."),
             ("key_all_bones", "Key All Bones", "Write keys for bones that do not move too."),
+            ("overwrite_existing", "Overwrite Existing", "Replace the results of an earlier run. Off: existing files are kept and the new ones get a number."),
             ("verify", "Verify", "Read the exported files back and measure the error."),
         )
         for name, label, tip in option_rows:
@@ -250,6 +252,40 @@ class MainWindow(QMainWindow):
         self.tolerance_spin.setValue(self.session.options.tolerance_degrees)
         options_layout.addRow("Tolerance Degrees", self.tolerance_spin)
         left.addWidget(options)
+
+        # Source Transform / Target Transform: preview only
+        self.transform_spins: list[list[QDoubleSpinBox]] = []
+        for slot, role in enumerate(("Source", "Target")):
+            group = QGroupBox(f"{role} Transform")
+            group.setToolTip("Move, rotate or scale this character in the preview. This does not affect the saved animations.")
+            form = QFormLayout(group)
+            spins: list[QDoubleSpinBox] = []
+            for label, low, high, step, value in (("Location", -100.0, 100.0, 0.1, 0.0), ("Rotation", -360.0, 360.0, 15.0, 0.0)):
+                row = QHBoxLayout()
+                for axis in "XYZ":
+                    spin = QDoubleSpinBox()
+                    spin.setRange(low, high)
+                    spin.setSingleStep(step)
+                    spin.setDecimals(2)
+                    spin.setValue(value)
+                    spin.setPrefix(axis + " ")
+                    spin.valueChanged.connect(self.transforms_changed)
+                    row.addWidget(spin)
+                    spins.append(spin)
+                form.addRow(label, row)
+            scale_spin = QDoubleSpinBox()
+            scale_spin.setRange(0.01, 100.0)
+            scale_spin.setSingleStep(0.1)
+            scale_spin.setDecimals(2)
+            scale_spin.setValue(1.0)
+            scale_spin.valueChanged.connect(self.transforms_changed)
+            spins.append(scale_spin)
+            form.addRow("Scale", scale_spin)
+            hint = QLabel("Location is in source character heights, rotation in degrees.")
+            hint.setWordWrap(True)
+            form.addRow(hint)
+            self.transform_spins.append(spins)
+            left.addWidget(group)
 
         self.bone_panels = [BonePanel("Source", self.bones_changed), BonePanel("Target", self.bones_changed)]
         for bone_panel in self.bone_panels:
@@ -447,6 +483,11 @@ class MainWindow(QMainWindow):
             setattr(self.session.options, name, box.isChecked())
         self.rebuild()
 
+    def transforms_changed(self) -> None:
+        for slot, spins in enumerate(self.transform_spins):
+            values = [spin.value() for spin in spins]
+            self.viewport.set_user_transform(slot, values[0:3], values[3:6], values[6])
+
     def bones_changed(self, panel: BonePanel, toggled_on: bool) -> None:
         slot = self.bone_panels.index(panel)
         if toggled_on:
@@ -510,7 +551,7 @@ class MainWindow(QMainWindow):
             centre_x = positions[pelvis, 0] if pelvis >= 0 else float(positions[:, 0].mean())
             both = session.source is not None and session.target is not None
             offset = (-0.5 if slot == 0 else 0.5) * SPACING if both else 0.0
-            self.viewport.set_layout(slot, scale, offset - centre_x * scale, pelvis, positions[pelvis] if pelvis >= 0 else np.zeros(3))
+            self.viewport.set_layout(slot, scale, offset, centre_x, pelvis, positions[pelvis] if pelvis >= 0 else np.zeros(3))
         self.viewport.show_mesh = self.mesh_box.isChecked()
         self.viewport.show_bones = self.bones_box.isChecked()
         self.viewport.stay_in_place = self.stay_box.isChecked()
