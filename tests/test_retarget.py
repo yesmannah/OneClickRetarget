@@ -225,3 +225,43 @@ def test_ik_helper_bones_are_pinned():
     out = session.retargeter.retarget(walk.t, walk.r, walk.s)
     positions, _, _ = forward_kinematics(target, out["r"], out["t"], out["s"])
     assert np.allclose(positions[:, target.index("ik_foot_l")], positions[:, target.index("foot_l")], atol=1e-9)
+
+
+def with_twist_bone(character, parent_name, animated_degrees=None):
+    """Adds 'upperarm_twist_02_l' below a bone, optionally turned around the arm in every animation."""
+    old = character.skeleton
+    parent = old.index(parent_name)
+    character.skeleton = type(old)(
+        old.names + ["upperarm_twist_02_l"], np.append(old.parents, parent), np.vstack([old.ref_t, [0.0, 0.0, 0.0]]),
+        np.vstack([old.ref_r, [0.0, 0.0, 0.0, 1.0]]), np.vstack([old.ref_s, [1.0, 1.0, 1.0]]), old.world_rot, old.end_sites,
+    )
+    axis = normalize(old.ref_t[old.children[parent][0]])[0]
+    for animation in character.animations:
+        frames = animation.t.shape[0]
+        turn = np.tile([0.0, 0.0, 0.0, 1.0], (frames, 1, 1))
+        if animated_degrees is not None:
+            turn[:, 0] = [qfrom_axis_angle(axis, degrees) for degrees in np.linspace(0.0, animated_degrees, frames)]
+        animation.t = np.concatenate([animation.t, np.zeros((frames, 1, 3))], axis=1)
+        animation.r = np.concatenate([animation.r, turn], axis=1)
+        animation.s = np.concatenate([animation.s, np.ones((frames, 1, 3))], axis=1)
+    return character
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_twist_bones_follow_the_source_bone_of_the_same_name(enabled):
+    session = Session()
+    session.source = with_twist_bone(load_character(sample("alpha.glb")), "upperarm_l", animated_degrees=60.0)
+    session.target = with_twist_bone(load_character(sample("alpha.glb")), "upperarm_l")
+    session.options = Options(move_twist_and_extra_bones=enabled)
+    assert session.build(), session.messages
+    twist = session.target.skeleton.index("upperarm_twist_02_l")
+    assert (twist in [bone for bone, _, _ in session.retargeter.extras]) == enabled
+    assert enabled or not session.retargeter.extras
+    animation = session.source.animations[0]
+    out = session.retargeter.retarget(animation.t, animation.r, animation.s)
+    turned = qangle(out["r"][:, twist], animation.r[:, twist])
+    if enabled:
+        assert turned.max() < 1e-4  # same skeleton on both sides: the local rotation comes out the same
+    else:
+        assert np.allclose(qangle(out["r"][:, twist], session.target.skeleton.ref_r[twist]), 0.0, atol=1e-4)
+        assert turned.max() > 59.0

@@ -69,6 +69,7 @@ An end bone (hand, foot, chest, head) has to be below its start bone in the hier
 | Match Bone Directions Per Frame | on | In every frame, turn the bones of those chains until they point exactly like the source. Needed when the source animation has translation or scale keys on bones, and for a single target bone that stands for several source bones. Skipped when `Enable IK` is on |
 | Enable IK | off | IK pass that matches hand and foot positions. Bone directions match less well when on |
 | Key All Bones | on | Write keys for bones that do not move too |
+| Move Twist And Extra Bones | on | Twist bones and other bones below the pelvis that are in no chain follow the source bone of the same name. Not in the Unreal plugin (there they keep their reference pose); `--no-extra-bones` on the command line |
 | Overwrite Existing | on | Replace the results of an earlier run. Off: existing files are kept and the new ones get a number (`Walk_RTG_1.glb`) |
 | Verify | on | Read the exported files back and measure the error |
 | Samples Per Animation | 12 | Number of poses compared per animation |
@@ -150,7 +151,7 @@ What this showed about Unreal files:
 
 - An animation FBX from Unreal carries the rest pose of the shared skeleton asset, not of the character the animation was made for. For the `MM_` animations that puts Quinn's pelvis about 2.8 cm lower than the engine does. Use the character's mesh FBX as the source and add the animation files to it to avoid this.
 - Unreal writes one extra frame at the end of an FBX animation, a copy of the last one (Blender shows the same). It is kept.
-- **Twist bones** (`upperarm_twist_01_l`, ...) and other bones that are in no chain keep their reference pose. The mannequin animations do animate them (up to 78 deg on a thigh twist bone in `MM_Attack_01`), so a mesh loses that twisting. The plugin's retargeter does not carry them over either.
+- **Twist bones** (`upperarm_twist_01_l`, ...) and other bones that are in no chain follow the source bone of the same name (option *Move Twist And Extra Bones*, on by default; the plugin's retargeter leaves them in their reference pose). Each one takes over what its source bone turned on top of its parent. Measured on `MM_Attack_01`, which animates them by up to 78 deg: the largest difference to the engine's twist bones went from 77.9 deg to 5.4 deg, which is the difference of the arm bone they hang on. Bones whose name does not exist on the source still keep their reference pose. Animations that do not animate the twist bones (`MM_Idle`) now show the 1.5 to 2.7 deg by which Manny's own rest pose differs from the rest pose stored in the animation file, for the same reason as the pelvis offset above.
 - IK helper bones are pinned to the hands and feet. Where an animation moves them on their own (`ik_hand_gun` in `MM_Attack_01`), that motion is not kept.
 
 What was **not** tested: characters with a mesh from Unreal, and other real production characters.
@@ -226,7 +227,7 @@ Code map: `characterizer.py` (step 2), `retarget.py` (steps 3 to 5), `verify.py`
 
 ```
 .venv\Scripts\pip install -r requirements-dev.txt
-.venv\Scripts\python -m pytest tests                  (48 tests: math, detection, pose alignment, transfer, IK, root motion, error metric, files, window)
+.venv\Scripts\python -m pytest tests                  (51 tests: math, detection, pose alignment, transfer, IK, root motion, error metric, files, window)
 .venv\Scripts\python tools\make_sample_rigs.py        (regenerates samples/)
 .venv\Scripts\python -m PyInstaller --noconfirm --windowed --name OneClickRetarget --exclude-module tkinter run.py
 ```

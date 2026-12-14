@@ -231,6 +231,7 @@ class MainWindow(QMainWindow):
             ("match_bone_directions_per_frame", "Match Bone Directions Per Frame", "Turn the bones of matching chains, frame by frame, until they point exactly like the source."),
             ("enable_ik", "Enable IK", "IK pass that matches hand and foot positions. Bone directions match slightly less well when on. Match Chain Bone Counts and Match Bone Directions Per Frame are skipped."),
             ("key_all_bones", "Key All Bones", "Write keys for bones that do not move too."),
+            ("move_twist_and_extra_bones", "Move Twist And Extra Bones", "Twist bones and other bones outside the detected chains follow the source bone of the same name. Not in the Unreal plugin."),
             ("overwrite_existing", "Overwrite Existing", "Replace the results of an earlier run. Off: existing files are kept and the new ones get a number."),
             ("verify", "Verify", "Read the exported files back and measure the error."),
         )

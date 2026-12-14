@@ -13,6 +13,7 @@ directly, in the world space both characters share:
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -40,6 +41,8 @@ class Options:
     enable_ik: bool = False
     overwrite_existing: bool = True
     key_all_bones: bool = True
+    # not in the Unreal plugin: twist bones and other bones outside the chains follow the source bone of the same name
+    move_twist_and_extra_bones: bool = True
     verify: bool = True
     samples_per_animation: int = 12
     tolerance_degrees: float = 1.0
@@ -377,6 +380,43 @@ class Retargeter:
                 self.pins.append((bone, other))
         if self.pins:
             self.note(f"{len(self.pins)} IK helper bones are pinned to the bones they shadow: " + ", ".join(target.names[bone] for bone, _ in self.pins) + ".")
+        self._find_extra_bones()
+
+    @staticmethod
+    def _plain_name(name: str) -> str:
+        """Lower case, without a namespace such as 'mixamorig:'."""
+        return re.split(r"[:|]", name)[-1].lower()
+
+    def _find_extra_bones(self) -> None:
+        """Twist bones and other target bones below the pelvis that no chain drives, matched to a source bone by name."""
+        self.extras: list[tuple[int, int, int]] = []  # target bone, source bone, source parent (-1: follow the plain world turn)
+        if not self.options.move_twist_and_extra_bones:
+            return
+        source, target = self.source, self.target
+        taken = {self.target_pelvis} | {bone for bone, _ in self.pins}
+        for bones in self.target_chains.values():
+            taken.update(bones)
+        source_by_name: dict[str, int] = {}
+        for bone, name in enumerate(source.names):
+            source_by_name.setdefault(self._plain_name(name), bone)
+        below_pelvis = {self.target_pelvis}
+        for bone in range(target.num_bones):
+            parent = int(target.parents[bone])
+            if parent not in below_pelvis:
+                continue
+            below_pelvis.add(bone)
+            if bone in taken:
+                continue
+            source_bone = source_by_name.get(self._plain_name(target.names[bone]), -1)
+            if source_bone < 0:
+                continue
+            source_parent = int(source.parents[source_bone])
+            same_parent = source_parent >= 0 and self._plain_name(source.names[source_parent]) == self._plain_name(target.names[parent])
+            self.extras.append((bone, source_bone, source_parent if same_parent else -1))
+        if self.extras:
+            names = [target.names[bone] for bone, _, _ in self.extras]
+            shown = ", ".join(names[:8]) + (", ..." if len(names) > 8 else "")
+            self.note(f"{len(names)} bones outside the chains (twist bones and the like) follow the source bone of the same name: {shown}.")
 
     @staticmethod
     def _leg_length(chains: dict[str, list[int]], positions: np.ndarray) -> float:
@@ -491,6 +531,19 @@ class Retargeter:
                 wanted_rot[start] = new_start
                 wanted_rot[middle] = new_middle
                 wanted_rot[end] = rot[:, end].copy()  # the hand or foot keeps the orientation the transfer gave it
+            out_t, out_r, out_s, pos, rot = self._solve(frames, wanted_rot, wanted_pos)
+
+        if self.extras:
+            # a twist bone takes over what its source bone turned on top of its parent, so it stays right
+            # even where the parent was corrected or interpolated
+            for bone, source_bone, source_parent in self.extras:
+                turn = delta(source_bone)
+                if source_parent >= 0:
+                    parent = int(target.parents[bone])
+                    parent_turn = qmul(rot[:, parent], qinv(self.target_pose_rot[parent]))
+                    turn = qmul(qmul(turn, qinv(delta(source_parent))), parent_turn)
+                wanted_rot[bone] = qnormalize(qmul(turn, self.target_pose_rot[bone]))
+                rot[:, bone] = wanted_rot[bone]  # an extra bone further down may hang on this one
             out_t, out_r, out_s, pos, rot = self._solve(frames, wanted_rot, wanted_pos)
 
         if self.pins:
