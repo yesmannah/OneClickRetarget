@@ -133,7 +133,27 @@ Checked independently in Blender 3.6: the source and the exported GLB and FBX fi
 
 What `Enable IK` buys on the same pair: without IK, hands and feet end up as far as 3.4 cm (`Squat`), 2.0 cm (`Walk`), 1.9 cm (`Stretch`) and 0.2 cm (`Wave`) from where the source has them, measured from the shoulder or hip and scaled by limb length (beta is about 188 cm tall). With IK on they are on the spot whenever the limb can reach it. The 14 degrees on the left arm come from `Stretch`, which moves the forearm bone itself; the hand follows that, so the arm has to bend differently.
 
-What was **not** tested: real production characters. The samples are synthetic, and the Blender meta-rig is the only skeleton here that was not made for this program. On that one, automatic detection found the pelvis, spine, clavicles, arms and legs, but took the `face` bone for the head (no bone in it is called "head") and found no fingers (they hang off palm bones, not off the hand). The head was fixed by picking it by hand. The Unreal mannequins have not been tried in this program.
+On the Blender meta-rig, the one skeleton above that was not made for this program, automatic detection found the pelvis, spine, clavicles, arms and legs, but took the `face` bone for the head (no bone in it is called "head") and found no fingers (they hang off palm bones, not off the hand). The head was fixed by picking it by hand.
+
+### Unreal mannequins (Manny and Quinn, UE 5.6)
+
+Six mannequin animations (`MM_Idle`, `MF_Unarmed_Jog_Fwd`, `MM_Attack_01`, `MM_Death_Front_01`, `MF_Pistol_Walk_Left`, `MM_Rifle_Jump_Start`) were exported from Unreal as FBX and read through Blender 3.6. The skeletal meshes themselves could not be exported without a visible editor, so **Quinn was a skeleton without a mesh**, written as GLB from the reference pose the engine reports for `SKM_Quinn_Simple`. The engine was also asked for the pose of every bone on every frame, for Manny and for Quinn, as a reference.
+
+- **Reading**: the 89 bones of the FBX files, as read by this program, sit within 0.0004 cm of the engine's own poses on every frame.
+- **Detection**: all 20 chains were found correctly on both, without picking anything by hand (spine_01 to spine_05, neck_01 and neck_02, head, clavicles, arms, legs down to the ball, five fingers per hand starting at the metacarpal).
+- **Manny → Quinn, six animations**: 0.001 deg largest error as GLB, 0.004 deg as FBX.
+- **Manny → beta** (different names, 3 spine bones, 1 neck bone): 0.175 deg. **Manny → gamma** (BVH, no fingers): 0.175 deg. **alpha → Quinn**: 0.007 deg.
+- **Manny → beta with Enable IK**: 14.150 deg on bone directions, FAIL, as expected with IK.
+- **Against the engine playing the same animation on Quinn** (Manny and Quinn share a skeleton, so the engine needs no retargeting for this): for `MF_Unarmed_Jog_Fwd` every bone of the exported file is within 0.17 cm and 0.001 deg of the engine's pose on all 54 frames. For the `MM_` animations the body bones are at most 3.3 cm (`MM_Idle`, `MM_Death_Front_01`) to 4.2 cm (`MM_Attack_01`) away, of which about 2.8 cm is the pelvis height explained below, and at most 1.9 to 5.4 deg off; the fingers differ by 6 deg on average, 15 deg at most. The rotation difference is intended: Manny's and Quinn's bone offsets point in slightly different directions, the engine copies the bone rotations as they are, and this program (like the plugin) turns the bones so that they point where the source's bones point.
+
+What this showed about Unreal files:
+
+- An animation FBX from Unreal carries the rest pose of the shared skeleton asset, not of the character the animation was made for. For the `MM_` animations that puts Quinn's pelvis about 2.8 cm lower than the engine does. Use the character's mesh FBX as the source and add the animation files to it to avoid this.
+- Unreal writes one extra frame at the end of an FBX animation, a copy of the last one (Blender shows the same). It is kept.
+- **Twist bones** (`upperarm_twist_01_l`, ...) and other bones that are in no chain keep their reference pose. The mannequin animations do animate them (up to 78 deg on a thigh twist bone in `MM_Attack_01`), so a mesh loses that twisting. The plugin's retargeter does not carry them over either.
+- IK helper bones are pinned to the hands and feet. Where an animation moves them on their own (`ik_hand_gun` in `MM_Attack_01`), that motion is not kept.
+
+What was **not** tested: characters with a mesh from Unreal, and other real production characters.
 
 ## The limits of "exactly the same"
 

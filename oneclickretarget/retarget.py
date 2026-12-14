@@ -329,7 +329,10 @@ class Retargeter:
             source_height = np.ptp(self.source_pose_pos[:, 1])
             target_height = np.ptp(self.target_pose_pos[:, 1])
             self.translation_scale = float(target_height / source_height) if source_height > 1e-9 else 1.0
-        self.note(f"Pelvis movement is scaled by {self.translation_scale:.3f} (target leg length / source leg length).")
+        units = ""
+        if not 0.2 <= self.translation_scale <= 5.0:
+            units = " The two files use different units (for example metres and centimetres); that is part of this number."
+        self.note(f"Pelvis movement is scaled by {self.translation_scale:.3f} (target leg length / source leg length).{units}")
 
         # root motion: a "Root" chain is the bone above the pelvis
         self.root_pair = next((pair for pair in self.pairs if pair.name == "Root"), None)

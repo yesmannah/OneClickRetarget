@@ -127,3 +127,10 @@ def test_overwrite_existing_off_writes_numbered_copies(tmp_path):
     session.options.overwrite_existing = True
     session.export(walk, str(tmp_path))
     assert len(os.listdir(tmp_path)) == 3
+
+
+def test_command_line_takes_add_more_than_once():
+    from oneclickretarget.cli import build_parser
+
+    arguments = build_parser().parse_args(["a.glb", "b.glb", "--add", "one.fbx", "--add", "two.fbx", "three.fbx"])
+    assert arguments.add == ["one.fbx", "two.fbx", "three.fbx"]

@@ -19,7 +19,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("target", help="target character (.glb .gltf .bvh .fbx)")
     parser.add_argument("-o", "--output", help="folder the retargeted animations are written to")
     parser.add_argument("--animations", nargs="*", help="names of the source animations to retarget (default: all)")
-    parser.add_argument("--add", nargs="*", default=[], help="extra animation files for the source skeleton")
+    parser.add_argument("--add", nargs="*", default=[], action="extend", help="extra animation files for the source skeleton (may be given more than once)")
     parser.add_argument("--format", choices=WRITE_FORMATS, help="output format (default: same as the target file)")
     parser.add_argument("--prefix", default="")
     parser.add_argument("--suffix", default="_RTG")
