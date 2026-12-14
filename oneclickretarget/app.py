@@ -8,10 +8,11 @@ import traceback
 from dataclasses import fields
 
 import numpy as np
-from PySide6.QtCore import QSettings, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QTextCharFormat, QTextCursor
+from PySide6.QtCore import QPointF, QRectF, QSettings, Qt, QTimer
+from PySide6.QtGui import QColor, QPainter, QPen, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QAbstractSpinBox,
     QApplication,
     QCheckBox,
     QComboBox,
@@ -20,9 +21,10 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
-    QGroupBox,
+    QFrame,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QLineEdit,
     QListWidget,
     QMainWindow,
@@ -30,14 +32,16 @@ from PySide6.QtWidgets import (
     QProgressDialog,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QSplitter,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
-from . import __version__
+from . import __version__, theme
 from .characterizer import MANUAL_BONE_LABELS, ManualBones, manual_bones_from_definition
 from .formats import FILE_FILTER, READ_EXTENSIONS, WRITE_FORMATS, default_write_format, load_character
 from .io_fbx import find_blender
@@ -50,26 +54,97 @@ NONE_LABEL = "(none)"
 SPACING = 1.25
 
 
-class BonePanel(QGroupBox):
-    """'Pick Bones By Hand' for one character: a switch and one drop-down per main bone."""
+class Category(QWidget):
+    """One collapsible category of the details panel: a header bar and rows of 'name | value'."""
+
+    NAME_WIDTH = 190
+
+    def __init__(self, title: str) -> None:
+        super().__init__()
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        self.header = QToolButton()
+        self.header.setObjectName("category")
+        self.header.setText(title)
+        self.header.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.header.setArrowType(Qt.ArrowType.DownArrow)
+        self.header.setCheckable(True)
+        self.header.setChecked(True)
+        self.header.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.header.toggled.connect(self._toggled)
+        outer.addWidget(self.header)
+        self.body = QWidget()
+        self.rows = QVBoxLayout(self.body)
+        self.rows.setContentsMargins(0, 0, 0, 0)
+        self.rows.setSpacing(0)
+        outer.addWidget(self.body)
+
+    def _toggled(self, expanded: bool) -> None:
+        self.header.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
+        self.body.setVisible(expanded)
+
+    def add_row(self, name: str | QWidget, value: QWidget | QLayout | None, tip: str = "", indent: int = 0, stretch: bool = False) -> QFrame:
+        """A row with its name on the left and its value on the right. Returns the row, so it can be hidden or greyed out."""
+        row = QFrame()
+        row.setObjectName("row")
+        row.setMinimumHeight(28)
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(22 + indent, 2, 10, 2)
+        layout.setSpacing(6)
+        label = QLabel(name) if isinstance(name, str) else name
+        label.setFixedWidth(self.NAME_WIDTH - indent)
+        layout.addWidget(label)
+        if isinstance(value, QLayout):
+            layout.addLayout(value, 1)
+        elif value is not None:
+            layout.addWidget(value, 1 if stretch else 0)
+        if not stretch:
+            layout.addStretch(1)
+        if tip:
+            row.setToolTip(tip)
+        self.rows.addWidget(row)
+        return row
+
+    def add_group(self, title: str, tip: str = "") -> list[QFrame]:
+        """An expandable row (closed at first). Rows appended to the returned list afterwards are shown and hidden with it."""
+        button = QToolButton()
+        button.setObjectName("group")
+        button.setText(title)
+        button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        button.setArrowType(Qt.ArrowType.RightArrow)
+        button.setCheckable(True)
+        members: list[QFrame] = []
+
+        def toggled(expanded: bool) -> None:
+            button.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
+            for member in members:
+                member.setVisible(expanded)
+
+        button.toggled.connect(toggled)
+        row = self.add_row(button, None, tip)
+        row.layout().setContentsMargins(6, 2, 10, 2)
+        button.setFixedWidth(self.NAME_WIDTH + 16)
+        return members
+
+
+class BonePanel(Category):
+    """'Pick Bones By Hand' for one character: a switch and one drop-down per main bone, greyed out until switched on."""
 
     def __init__(self, role: str, on_change) -> None:
         super().__init__(f"{role} Bones")
         self.role = role
         self._on_change = on_change
         self._loading = False
-        layout = QVBoxLayout(self)
-        self.enabled_box = QCheckBox("Pick Bones By Hand")
-        self.enabled_box.setToolTip(
-            "Use the bones chosen below instead of the detected ones. Turning this on fills in what the detection found, "
-            "so only the wrong ones need changing."
-        )
+        self.enabled_box = QCheckBox()
         self.enabled_box.toggled.connect(self._toggled)
-        layout.addWidget(self.enabled_box)
-        self.form_widget = QWidget()
-        form = QFormLayout(self.form_widget)
-        form.setContentsMargins(0, 0, 0, 0)
+        self.add_row(
+            "Pick Bones By Hand", self.enabled_box,
+            "Use the bones chosen below instead of the detected ones. Turning this on fills in what the detection found, "
+            "so only the wrong ones need changing.",
+        )
         self.combos: dict[str, QComboBox] = {}
+        self.bone_rows: list[QFrame] = []
         tips = {
             "pelvis": "The hip bone the spine and both legs hang off.",
             "chest": "The last spine bone, the one the neck and both arms are attached to. Bones between the pelvis and this bone become the spine.",
@@ -85,14 +160,19 @@ class BonePanel(QGroupBox):
         }
         for key, label in MANUAL_BONE_LABELS.items():
             combo = QComboBox()
-            combo.setToolTip(tips[key])
             combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-            combo.setMinimumContentsLength(14)
+            combo.setMinimumContentsLength(16)
+            combo.setMinimumWidth(170)
+            combo.addItem(NONE_LABEL)
             combo.activated.connect(self._picked)
             self.combos[key] = combo
-            form.addRow(label, combo)
-        layout.addWidget(self.form_widget)
-        self.form_widget.setVisible(False)
+            self.bone_rows.append(self.add_row(label, combo, tips[key]))
+        self._set_rows_enabled(False)
+
+    def _set_rows_enabled(self, enabled: bool) -> None:
+        for row in self.bone_rows:
+            for child in row.findChildren(QWidget):
+                child.setEnabled(enabled)
 
     def set_bone_names(self, names: list[str]) -> None:
         """Called when the character changes: the picks are reset."""
@@ -102,7 +182,7 @@ class BonePanel(QGroupBox):
             combo.clear()
             combo.addItem(NONE_LABEL)
             combo.addItems(names)
-        self.form_widget.setVisible(False)
+        self._set_rows_enabled(False)
         self._loading = False
 
     def fill(self, bones: ManualBones) -> None:
@@ -122,7 +202,7 @@ class BonePanel(QGroupBox):
         return bones
 
     def _toggled(self, checked: bool) -> None:
-        self.form_widget.setVisible(checked)
+        self._set_rows_enabled(checked)
         if not self._loading:
             self._on_change(self, toggled_on=checked)
 
@@ -131,10 +211,53 @@ class BonePanel(QGroupBox):
             self._on_change(self, toggled_on=False)
 
 
+class AxisGizmo(QWidget):
+    """The small X Y Z cross in the corner of the preview: shows which way the camera is looking."""
+
+    def __init__(self, viewport: Viewport) -> None:
+        super().__init__(viewport)
+        self.viewport = viewport
+        self.setFixedSize(64, 64)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self._shown = (None, None)
+
+    def refresh(self) -> None:
+        if self._shown != (self.viewport.yaw, self.viewport.pitch):
+            self.update()
+
+    def paintEvent(self, _event) -> None:
+        self._shown = (self.viewport.yaw, self.viewport.pitch)
+        yaw, pitch = np.radians(self.viewport.yaw), np.radians(self.viewport.pitch)
+        forward = -np.array([np.sin(yaw) * np.cos(pitch), np.sin(pitch), np.cos(yaw) * np.cos(pitch)])
+        right = np.cross(forward, [0.0, 1.0, 0.0])
+        right /= max(np.linalg.norm(right), 1e-9)
+        up = np.cross(right, forward)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        font = painter.font()
+        font.setPointSize(7)
+        font.setBold(True)
+        painter.setFont(font)
+        centre = QPointF(24.0, 40.0)
+        axes = [("X", (1.0, 0.0, 0.0), "#e0483c"), ("Y", (0.0, 1.0, 0.0), "#6cc24a"), ("Z", (0.0, 0.0, 1.0), "#3c8cf0")]
+        # far axes first, so the one pointing at the viewer is drawn on top
+        for label, axis, colour in sorted(axes, key=lambda item: np.dot(item[1], forward), reverse=True):
+            tip = centre + QPointF(float(np.dot(axis, right)), -float(np.dot(axis, up))) * 20.0
+            pen = QPen(QColor(colour))
+            pen.setWidthF(1.8)
+            painter.setPen(pen)
+            painter.drawLine(centre, tip)
+            offset = QPointF(float(np.dot(axis, right)), -float(np.dot(axis, up))) * 8.0
+            painter.drawText(QRectF(tip.x() + offset.x() - 6, tip.y() + offset.y() - 6, 12, 12), Qt.AlignmentFlag.AlignCenter, label)
+        painter.end()
+
+
 class ExportDialog(QDialog):
     def __init__(self, parent, count: int, folder: str, prefix: str, suffix: str, write_format: str) -> None:
         super().__init__(parent)
         self.setWindowTitle(f"Retarget {count} Animation{'s' if count != 1 else ''}")
+        theme.dark_title_bar(self)
         form = QFormLayout(self)
         row = QHBoxLayout()
         self.folder_edit = QLineEdit(folder)
@@ -184,190 +307,264 @@ class MainWindow(QMainWindow):
         self._last_tick = time.perf_counter()
         self._building = False
 
-        # ---- left panel
-        panel = QWidget()
-        left = QVBoxLayout(panel)
+        # ---- left column, top: the details panel with its categories
+        details = QWidget()
+        details.setObjectName("details")
+        details_layout = QVBoxLayout(details)
+        details_layout.setContentsMargins(0, 0, 0, 0)
+        details_layout.setSpacing(0)
 
+        characters = Category("Characters")
         self.path_edits: list[QLineEdit] = []
-        files = QGroupBox("Characters")
-        files_layout = QFormLayout(files)
         for slot, role in enumerate(("Source", "Target")):
             row = QHBoxLayout()
+            row.setSpacing(4)
             edit = QLineEdit()
             edit.setReadOnly(True)
             edit.setPlaceholderText("glb / gltf / bvh / fbx, or drop a file on the window")
-            button = QPushButton("Browse...")
+            button = QPushButton("...")
+            button.setObjectName("small")
+            button.setFixedWidth(34)
+            button.setToolTip(f"Pick the {role.lower()} character file.")
             button.clicked.connect(lambda _checked=False, s=slot: self.browse_character(s))
-            row.addWidget(edit)
+            row.addWidget(edit, 1)
             row.addWidget(button)
             self.path_edits.append(edit)
-            files_layout.addRow(role, row)
-        swap = QPushButton("Swap Source / Target")
-        swap.clicked.connect(self.swap)
-        files_layout.addRow(swap)
-        left.addWidget(files)
+            characters.add_row(
+                f"{role} Character", row,
+                "The character the animations come from." if slot == 0 else "The character the animations are retargeted to.", stretch=True,
+            )
+        details_layout.addWidget(characters)
 
-        animations = QGroupBox("Source Animations")
-        animations_layout = QVBoxLayout(animations)
-        self.animation_list = QListWidget()
-        self.animation_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.animation_list.setMinimumHeight(140)
-        self.animation_list.currentRowChanged.connect(self.animation_clicked)
-        self.animation_list.itemSelectionChanged.connect(self.update_export_button)
-        animations_layout.addWidget(self.animation_list)
-        add_button = QPushButton("Add Animation Files...")
-        add_button.setToolTip("Load more animations for the source character from other files with the same bone names (one BVH or FBX per animation, for example).")
-        add_button.clicked.connect(self.add_animations)
-        animations_layout.addWidget(add_button)
-        left.addWidget(animations, 1)
-
-        options = QGroupBox("Options")
-        options_layout = QFormLayout(options)
-        self.option_boxes: dict[str, QCheckBox] = {}
-        option_rows = (
-            ("use_t_pose", "Use T Pose", "Off: the source keeps its reference pose and the target is matched to it. On: both characters are put into a T-pose first."),
-            ("exact_bone_alignment", "Exact Bone Alignment", "For chains with the same number of bones, align every bone to its source bone and copy rotations one to one."),
-            ("match_chain_bone_counts", "Match Chain Bone Counts", "When a chain has a short extra bone at its end on one side only, cut the longer chain so the bone counts match."),
-            ("match_bone_directions_per_frame", "Match Bone Directions Per Frame", "Turn the bones of matching chains, frame by frame, until they point exactly like the source."),
-            ("enable_ik", "Enable IK", "IK pass that matches hand and foot positions. Bone directions match slightly less well when on. Match Chain Bone Counts and Match Bone Directions Per Frame are skipped."),
-            ("key_all_bones", "Key All Bones", "Write keys for bones that do not move too."),
-            ("move_twist_and_extra_bones", "Move Twist And Extra Bones", "Twist bones and other bones outside the detected chains follow the source bone of the same name. Not in the Unreal plugin."),
-            ("overwrite_existing", "Overwrite Existing", "Replace the results of an earlier run. Off: existing files are kept and the new ones get a number."),
-            ("verify", "Verify", "Read the exported files back and measure the error."),
-        )
-        for name, label, tip in option_rows:
-            box = QCheckBox(label)
-            box.setToolTip(tip)
-            box.setChecked(getattr(self.session.options, name))
-            box.toggled.connect(self.options_changed)
-            self.option_boxes[name] = box
-            options_layout.addRow(box)
-        self.samples_spin = QSpinBox()
-        self.samples_spin.setRange(1, 200)
-        self.samples_spin.setValue(self.session.options.samples_per_animation)
-        options_layout.addRow("Samples Per Animation", self.samples_spin)
-        self.tolerance_spin = QDoubleSpinBox()
-        self.tolerance_spin.setRange(0.0, 90.0)
-        self.tolerance_spin.setDecimals(2)
-        self.tolerance_spin.setSingleStep(0.1)
-        self.tolerance_spin.setValue(self.session.options.tolerance_degrees)
-        options_layout.addRow("Tolerance Degrees", self.tolerance_spin)
-        left.addWidget(options)
-
-        # Source Transform / Target Transform: preview only
+        # Source Transform / Target Transform / Stay in Place: preview only
+        preview = Category("Preview")
         self.transform_spins: list[list[QDoubleSpinBox]] = []
         for slot, role in enumerate(("Source", "Target")):
-            group = QGroupBox(f"{role} Transform")
-            group.setToolTip("Move, rotate or scale this character in the preview. This does not affect the saved animations.")
-            form = QFormLayout(group)
+            tip = (
+                "Move, rotate or scale this character in the preview. This does not affect the saved animations. "
+                "Location is in source character heights, rotation in degrees."
+            )
+            members = preview.add_group(f"{role} Transform", tip)
             spins: list[QDoubleSpinBox] = []
             for label, low, high, step, value in (("Location", -100.0, 100.0, 0.1, 0.0), ("Rotation", -360.0, 360.0, 15.0, 0.0)):
                 row = QHBoxLayout()
+                row.setSpacing(4)
                 for axis in "XYZ":
-                    spin = QDoubleSpinBox()
-                    spin.setRange(low, high)
-                    spin.setSingleStep(step)
-                    spin.setDecimals(2)
-                    spin.setValue(value)
-                    spin.setPrefix(axis + " ")
+                    spin = self._number(low, high, step, value)
+                    spin.setProperty("axis", axis)
+                    spin.setToolTip(f"{label} {axis}")
                     spin.valueChanged.connect(self.transforms_changed)
                     row.addWidget(spin)
                     spins.append(spin)
-                form.addRow(label, row)
-            scale_spin = QDoubleSpinBox()
-            scale_spin.setRange(0.01, 100.0)
-            scale_spin.setSingleStep(0.1)
-            scale_spin.setDecimals(2)
-            scale_spin.setValue(1.0)
+                row.addStretch(1)
+                members.append(preview.add_row(label, row, tip, indent=16, stretch=True))
+            scale_spin = self._number(0.01, 100.0, 0.1, 1.0)
             scale_spin.valueChanged.connect(self.transforms_changed)
             spins.append(scale_spin)
-            form.addRow("Scale", scale_spin)
-            hint = QLabel("Location is in source character heights, rotation in degrees.")
-            hint.setWordWrap(True)
-            form.addRow(hint)
+            members.append(preview.add_row("Scale", scale_spin, tip, indent=16))
+            for member in members:
+                member.setVisible(False)
             self.transform_spins.append(spins)
-            left.addWidget(group)
+        self.stay_box = QCheckBox()
+        self.stay_box.setChecked(True)
+        self.stay_box.toggled.connect(self.view_changed)
+        preview.add_row("Stay in Place", self.stay_box, "Keep animations that walk away in view by holding the character in its spot. Does not affect the saved animations.")
+        details_layout.addWidget(preview)
 
         self.bone_panels = [BonePanel("Source", self.bones_changed), BonePanel("Target", self.bones_changed)]
         for bone_panel in self.bone_panels:
-            left.addWidget(bone_panel)
+            details_layout.addWidget(bone_panel)
 
-        self.export_button = QPushButton("Retarget 0 Animations...")
-        self.export_button.setMinimumHeight(36)
-        self.export_button.clicked.connect(self.export)
-        left.addWidget(self.export_button)
+        self.option_boxes: dict[str, QCheckBox] = {}
+        option_rows = {
+            "Retarget": (
+                ("use_t_pose", "Use T Pose", "Off: the source keeps its reference pose and the target is matched to it. On: both characters are put into a T-pose first."),
+                ("exact_bone_alignment", "Exact Bone Alignment", "For chains with the same number of bones, align every bone to its source bone and copy rotations one to one."),
+                ("match_chain_bone_counts", "Match Chain Bone Counts", "When a chain has a short extra bone at its end on one side only, cut the longer chain so the bone counts match."),
+                ("match_bone_directions_per_frame", "Match Bone Directions Per Frame", "Turn the bones of matching chains, frame by frame, until they point exactly like the source."),
+                ("enable_ik", "Enable IK", "IK pass that matches hand and foot positions. Bone directions match slightly less well when on. Match Chain Bone Counts and Match Bone Directions Per Frame are skipped."),
+                ("move_twist_and_extra_bones", "Move Twist And Extra Bones", "Twist bones and other bones outside the detected chains follow the source bone of the same name. Not in the Unreal plugin."),
+            ),
+            "Output": (
+                ("key_all_bones", "Key All Bones", "Write keys for bones that do not move too."),
+                ("overwrite_existing", "Overwrite Existing", "Replace the results of an earlier run. Off: existing files are kept and the new ones get a number."),
+            ),
+            "Verification": (
+                ("verify", "Verify", "Read the exported files back and measure the error."),
+            ),
+        }
+        categories: dict[str, Category] = {}
+        for title, rows in option_rows.items():
+            category = categories[title] = Category(title)
+            for name, label, tip in rows:
+                box = QCheckBox()
+                box.setChecked(getattr(self.session.options, name))
+                box.toggled.connect(self.options_changed)
+                self.option_boxes[name] = box
+                category.add_row(label, box, tip)
+            details_layout.addWidget(category)
+        self.samples_spin = QSpinBox()
+        self.samples_spin.setRange(1, 200)
+        self.samples_spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.samples_spin.setFixedWidth(84)
+        self.samples_spin.setValue(self.session.options.samples_per_animation)
+        categories["Verification"].add_row("Samples Per Animation", self.samples_spin, "How many poses of each animation are compared with the source.")
+        self.tolerance_spin = self._number(0.0, 90.0, 0.1, self.session.options.tolerance_degrees)
+        categories["Verification"].add_row("Tolerance Degrees", self.tolerance_spin, "A chain that is further off than this is marked FAIL in the report.")
+        details_layout.addStretch(1)
 
         scroll = QScrollArea()
-        scroll.setWidget(panel)
+        scroll.setWidget(details)
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setMinimumWidth(400)
+        scroll.setMinimumWidth(430)
 
-        # ---- right side: preview, transport, log
+        # ---- left column, below: animation list, the two buttons, the log
+        lower = QWidget()
+        lower_layout = QVBoxLayout(lower)
+        lower_layout.setContentsMargins(8, 0, 8, 8)
+        lower_layout.setSpacing(6)
+        self.animations_heading = QLabel()
+        self.animations_heading.setObjectName("heading")
+        lower_layout.addWidget(self.animations_heading)
+        search_row = QHBoxLayout()
+        search_row.setSpacing(6)
+        self.search_edit = QLineEdit()
+        self.search_edit.setObjectName("search")
+        self.search_edit.setPlaceholderText("Search Animations")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.textChanged.connect(self.filter_animations)
+        search_row.addWidget(self.search_edit, 1)
+        add_button = QPushButton("Add Files...")
+        add_button.setObjectName("small")
+        add_button.setToolTip("Load more animations for the source character from other files with the same bone names (one BVH or FBX per animation, for example).")
+        add_button.clicked.connect(self.add_animations)
+        search_row.addWidget(add_button)
+        lower_layout.addLayout(search_row)
+
+        list_box = QVBoxLayout()
+        list_box.setSpacing(0)
+        list_header = QLabel("Name  ▴")
+        list_header.setObjectName("listHeader")
+        list_box.addWidget(list_header)
+        self.animation_list = QListWidget()
+        self.animation_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.animation_list.setAlternatingRowColors(True)
+        self.animation_list.setMinimumHeight(110)
+        self.animation_list.currentRowChanged.connect(self.animation_clicked)
+        self.animation_list.itemSelectionChanged.connect(self.update_export_button)
+        list_box.addWidget(self.animation_list, 1)
+        lower_layout.addLayout(list_box, 3)
+
+        buttons = QHBoxLayout()
+        buttons.setSpacing(8)
+        self.export_button = QPushButton("Retarget 0 Animations...")
+        self.export_button.setObjectName("primary")
+        self.export_button.setFixedHeight(34)
+        self.export_button.clicked.connect(self.export)
+        buttons.addWidget(self.export_button, 1)
+        swap = QPushButton("Swap Source / Target")
+        swap.setFixedHeight(34)
+        swap.clicked.connect(self.swap)
+        buttons.addWidget(swap)
+        lower_layout.addLayout(buttons)
+
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMinimumHeight(90)
+        self.log.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        lower_layout.addWidget(self.log, 2)
+
+        left = QSplitter(Qt.Orientation.Vertical)
+        left.addWidget(scroll)
+        left.addWidget(lower)
+        left.setChildrenCollapsible(False)
+        left.setSizes([330, 530])
+
+        # ---- right column: the preview with its overlay text, and the transport bar below it
         right = QWidget()
         right_layout = QVBoxLayout(right)
         right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(0)
+        self.viewport = Viewport()
+        overlay = QVBoxLayout(self.viewport)
+        overlay.setContentsMargins(10, 8, 10, 8)
+        overlay.setSpacing(2)
+        shadow_style = "color: #f0f0f0; background: transparent;"
+        for text in ("Left: source (orange bones)     Right: target (blue bones)", "Live preview. Nothing is saved until you press Retarget."):
+            hint = QLabel(text)
+            hint.setStyleSheet(shadow_style)
+            hint.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            overlay.addWidget(hint)
         self.status = QLabel("Pick a source character and a target character.")
         self.status.setWordWrap(True)
-        self.status.setContentsMargins(6, 4, 6, 0)
-        right_layout.addWidget(self.status)
-        self.viewport = Viewport()
+        self.status.setStyleSheet("color: #9cc8ff; background: transparent;")
+        self.status.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        overlay.addWidget(self.status)
+        overlay.addStretch(1)
+        self.gizmo = AxisGizmo(self.viewport)
+        overlay.addWidget(self.gizmo, 0, Qt.AlignmentFlag.AlignLeft)
         right_layout.addWidget(self.viewport, 1)
 
-        transport = QHBoxLayout()
-        transport.setContentsMargins(6, 0, 6, 0)
+        transport_bar = QWidget()
+        transport_bar.setObjectName("transport")
+        transport = QHBoxLayout(transport_bar)
+        transport.setContentsMargins(8, 5, 10, 5)
+        transport.setSpacing(10)
         self.play_button = QPushButton("Pause")
-        self.play_button.setFixedWidth(70)
+        self.play_button.setObjectName("small")
+        self.play_button.setFixedWidth(72)
         self.play_button.clicked.connect(self.toggle_play)
+        self.animation_label = QLabel("")
+        self.animation_label.setMinimumWidth(120)
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.setRange(0, 0)
         self.slider.sliderMoved.connect(self.scrub)
         self.slider.sliderPressed.connect(lambda: self.scrub(self.slider.value()))
-        self.frame_label = QLabel("0 / 0")
-        self.frame_label.setMinimumWidth(80)
-        self.stay_box = QCheckBox("Stay in Place")
-        self.stay_box.setToolTip("Keep animations that walk away in view by holding the character in its spot. Does not affect the saved animations.")
-        self.stay_box.setChecked(True)
-        self.stay_box.toggled.connect(self.view_changed)
+        self.frame_label = QLabel("0.00 / 0.00 s")
+        self.frame_label.setMinimumWidth(92)
+        self.frame_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.bones_box = QCheckBox("Bones")
         self.bones_box.setToolTip("Draw the skeletons as lines (source orange, target blue).")
         self.bones_box.setChecked(True)
         self.bones_box.toggled.connect(self.view_changed)
         self.mesh_box = QCheckBox("Mesh")
+        self.mesh_box.setToolTip("Draw the characters' meshes, when their files have one.")
         self.mesh_box.setChecked(True)
         self.mesh_box.toggled.connect(self.view_changed)
-        for widget in (self.play_button, self.slider, self.frame_label, self.stay_box, self.bones_box, self.mesh_box):
+        for widget in (self.play_button, self.animation_label, self.slider, self.frame_label, self.bones_box, self.mesh_box):
             transport.addWidget(widget, 1 if widget is self.slider else 0)
-        right_layout.addLayout(transport)
-
-        self.log = QPlainTextEdit()
-        self.log.setReadOnly(True)
-        font = QFont("Consolas")
-        font.setStyleHint(QFont.StyleHint.Monospace)
-        self.log.setFont(font)
-        self.log.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
-
-        vertical = QSplitter(Qt.Orientation.Vertical)
-        vertical.addWidget(right)
-        vertical.addWidget(self.log)
-        vertical.setStretchFactor(0, 4)
-        vertical.setStretchFactor(1, 1)
-        vertical.setSizes([640, 200])
+        right_layout.addWidget(transport_bar)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
-        splitter.addWidget(scroll)
-        splitter.addWidget(vertical)
+        splitter.addWidget(left)
+        splitter.addWidget(right)
+        splitter.setChildrenCollapsible(False)
+        splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
-        splitter.setSizes([420, 980])
+        splitter.setSizes([540, 860])
         self.setCentralWidget(splitter)
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(16)
 
+        self.update_animations_heading()
         self.write_log("Left drag: orbit.  Right drag: pan.  Wheel: zoom.  Double click: reset the view.")
         if not find_blender():
             self.write_log("Blender was not found: FBX files cannot be read or written (glTF, GLB and BVH work).")
+
+    @staticmethod
+    def _number(low: float, high: float, step: float, value: float) -> QDoubleSpinBox:
+        """A number field without arrow buttons, as in the Unreal details panel (wheel and arrow keys still step it)."""
+        spin = QDoubleSpinBox()
+        spin.setRange(low, high)
+        spin.setSingleStep(step)
+        spin.setDecimals(2)
+        spin.setValue(value)
+        spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        spin.setFixedWidth(84)
+        return spin
 
     # ------------------------------------------------------------------ log
 
@@ -438,13 +635,33 @@ class MainWindow(QMainWindow):
         source = self.session.source
         if source:
             for animation in source.animations:
-                self.animation_list.addItem(f"{animation.name}    ({animation.num_frames} frames, {animation.fps:g} fps)")
+                self.animation_list.addItem(animation.name)
+                length = animation.num_frames / animation.fps if animation.fps > 0 else 0.0
+                self.animation_list.item(self.animation_list.count() - 1).setToolTip(f"{animation.num_frames} frames, {animation.fps:g} fps, {length:.2f} s")
         self.animation_list.blockSignals(False)
+        self.update_animations_heading()
+        self.filter_animations()
         self.current = None
         self.cache = None
         if source and source.animations:
             row = next((i for i, animation in enumerate(source.animations) if animation.name == keep), 0)
             self.animation_list.setCurrentRow(row)
+        self.update_export_button()
+
+    def update_animations_heading(self) -> None:
+        source = self.session.source
+        name = source.name if source else "the source"
+        self.animations_heading.setText(f"Animations of {name}   (click to preview, select the ones to retarget)")
+
+    def filter_animations(self) -> None:
+        """The search box: animations whose name does not contain the text are hidden (and not retargeted)."""
+        wanted = self.search_edit.text().strip().lower()
+        for row in range(self.animation_list.count()):
+            item = self.animation_list.item(row)
+            hidden = bool(wanted) and wanted not in item.text().lower()
+            item.setHidden(hidden)
+            if hidden:
+                item.setSelected(False)
         self.update_export_button()
 
     def add_animations(self) -> None:
@@ -563,6 +780,7 @@ class MainWindow(QMainWindow):
         source = self.session.source
         self.current = source.animations[row] if source and 0 <= row < len(source.animations) else None
         self.play_time = 0.0
+        self.animation_label.setText(self.current.name if self.current else "")
         self.prepare_animation()
 
     def prepare_animation(self) -> None:
@@ -611,12 +829,15 @@ class MainWindow(QMainWindow):
             self.slider.blockSignals(True)
             self.slider.setValue(frame)
             self.slider.blockSignals(False)
-        self.frame_label.setText(f"{frame + 1} / {total}")
+        fps = self.current.fps if self.current and self.current.fps > 0 else 30.0
+        self.frame_label.setText(f"{frame / fps:.2f} / {max(total - 1, 0) / fps:.2f} s")
+        self.frame_label.setToolTip(f"Frame {frame + 1} of {total}")
 
     def tick(self) -> None:
         now = time.perf_counter()
         elapsed = now - self._last_tick
         self._last_tick = now
+        self.gizmo.refresh()
         if not self.playing or self.current is None or self.current.num_frames < 2 or self.slider.isSliderDown():
             return
         length = self.current.num_frames / self.current.fps
@@ -645,7 +866,7 @@ class MainWindow(QMainWindow):
         if not source:
             return []
         rows = sorted({index.row() for index in self.animation_list.selectedIndexes()})
-        return [source.animations[row] for row in rows if row < len(source.animations)]
+        return [source.animations[row] for row in rows if row < len(source.animations) and not self.animation_list.item(row).isHidden()]
 
     def update_export_button(self) -> None:
         count = len(self.selected_animations())
@@ -708,8 +929,9 @@ class MainWindow(QMainWindow):
 def run(paths: list[str] | None = None, screenshot: str | None = None) -> int:
     configure_surface_format()
     app = QApplication.instance() or QApplication(sys.argv[:1])
-    app.setStyle("Fusion")
+    theme.apply(app)
     window = MainWindow()
+    theme.dark_title_bar(window)
     window.show()
     for slot, path in enumerate((paths or [])[:2]):
         window.load(slot, path)

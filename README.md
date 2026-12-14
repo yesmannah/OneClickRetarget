@@ -26,9 +26,9 @@ To try it straight away, load `samples/alpha.glb` as the source and `samples/bet
 
 ## Usage
 
-1. **Source** and **Target**: press **Browse...** for each, or drop files on the window (the first becomes the source, the second the target). If they ended up the wrong way round, press **Swap Source / Target**.
+1. **Source Character** and **Target Character** (category *Characters*, top left): press **...** for each, or drop files on the window (the first becomes the source, the second the target). If they ended up the wrong way round, press **Swap Source / Target**.
 2. The preview shows both characters side by side, source on the left, target on the right. The source stands in its own **reference pose**, and the target is automatically put into **the same pose** (if the source is in an A-pose, a target modelled in a T-pose becomes an A-pose too).
-3. The list on the left shows **only the animations of the source**. Click one and the source plays it while the target follows live. **Add Animation Files...** loads more animations for the source from other files that use the same bone names (one BVH or FBX per animation, for example).
+3. The list on the left shows **only the animations of the source**. Click one and the source plays it while the target follows live. The search box above the list narrows it down (hidden animations are not retargeted). **Add Files...** loads more animations for the source from other files that use the same bone names (one BVH or FBX per animation, for example).
 4. Select the animations to save (Ctrl or Shift for several, Ctrl+A for all) and press **Retarget N Animations...**
 5. Choose the folder, the Prefix / Suffix and the format, and press **Export**. One file per animation is written, named Prefix + animation name + Suffix. Each file holds the target character with that one animation.
 6. The log at the bottom shows the result and the measured error per chain.
