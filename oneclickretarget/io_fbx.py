@@ -1,0 +1,135 @@
+"""FBX support through Blender.
+
+FBX is a closed format; reading it properly needs either the Autodesk FBX SDK or a full reimplementation.
+Blender has one, so when Blender is installed this module asks it (headless, no window) to convert:
+  reading:  .fbx -> .glb, which is then read by io_gltf
+  writing:  .glb written by io_gltf -> .fbx
+Everything FBX related lives in this file. Without Blender the rest of the program still works with glTF and BVH.
+"""
+from __future__ import annotations
+
+import glob
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+
+_IMPORT_SCRIPT = r"""
+import sys
+import bpy
+
+source, destination = sys.argv[sys.argv.index("--") + 1:][:2]
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.ops.import_scene.fbx(filepath=source)
+arguments = dict(filepath=destination, export_format="GLB", export_animations=True)
+extras = dict(export_animation_mode="ACTIONS", export_force_sampling=True, export_optimize_animation_size=False,
+              export_anim_slide_to_zero=True)
+try:
+    bpy.ops.export_scene.gltf(**arguments, **extras)
+except TypeError:
+    bpy.ops.export_scene.gltf(**arguments)
+"""
+
+_EXPORT_SCRIPT = r"""
+import sys
+import bpy
+
+source, destination, fps = sys.argv[sys.argv.index("--") + 1:][:3]
+bpy.ops.wm.read_factory_settings(use_empty=True)
+fps = float(fps)
+bpy.context.scene.render.fps = max(1, round(fps))
+bpy.context.scene.render.fps_base = max(1, round(fps)) / fps
+bpy.ops.import_scene.gltf(filepath=source)
+start, end = None, None
+for action in bpy.data.actions:
+    low, high = action.frame_range
+    start = low if start is None else min(start, low)
+    end = high if end is None else max(end, high)
+if start is not None:
+    bpy.context.scene.frame_start = int(start)
+    bpy.context.scene.frame_end = int(round(end))
+bpy.ops.export_scene.fbx(filepath=destination, add_leaf_bones=False, bake_anim=True, bake_anim_use_nla_strips=False,
+                         bake_anim_use_all_actions=True, bake_anim_simplify_factor=0.0, bake_anim_force_startend_keying=True)
+"""
+
+
+class FbxError(Exception):
+    pass
+
+
+def find_blender() -> str | None:
+    """Path of a Blender executable, or None. Set the environment variable OCR_BLENDER to force one."""
+    forced = os.environ.get("OCR_BLENDER")
+    if forced and os.path.isfile(forced):
+        return forced
+    found = shutil.which("blender")
+    if found:
+        return found
+    candidates: list[str] = []
+    for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)"), os.environ.get("ProgramW6432")):
+        if base:
+            candidates += glob.glob(os.path.join(base, "Blender Foundation", "Blender*", "blender.exe"))
+    candidates += glob.glob("/Applications/Blender*.app/Contents/MacOS/Blender")
+    candidates += glob.glob("/usr/bin/blender") + glob.glob("/snap/bin/blender")
+
+    def version(path: str) -> tuple[int, ...]:
+        numbers = re.findall(r"\d+", os.path.basename(os.path.dirname(path)))
+        return tuple(int(number) for number in numbers)
+
+    candidates = sorted(set(candidates), key=version, reverse=True)
+    return candidates[0] if candidates else None
+
+
+def _run_blender(script: str, arguments: list[str]) -> None:
+    blender = find_blender()
+    if not blender:
+        raise FbxError(
+            "FBX files are converted with Blender, and Blender was not found on this computer. "
+            "Install Blender (free, blender.org) or set the environment variable OCR_BLENDER to blender.exe, "
+            "or use glTF / GLB / BVH files instead."
+        )
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as handle:
+        handle.write(script)
+        script_path = handle.name
+    try:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        result = subprocess.run(
+            [blender, "--background", "--factory-startup", "--python-exit-code", "1", "--python", script_path, "--", *arguments],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=900,
+            creationflags=flags,
+        )
+    finally:
+        os.unlink(script_path)
+    if result.returncode != 0:
+        tail = "\n".join((result.stdout + "\n" + result.stderr).strip().splitlines()[-12:])
+        raise FbxError(f"Blender could not convert the file:\n{tail}")
+
+
+def _cache_dir() -> str:
+    path = os.path.join(tempfile.gettempdir(), "OneClickRetargetStandalone", "fbx_cache")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def fbx_to_glb(path: str) -> str:
+    """Converts an FBX file to GLB (cached by file path, size and modification time). Returns the GLB path."""
+    stat = os.stat(path)
+    key = hashlib.sha1(f"{os.path.abspath(path)}|{stat.st_size}|{stat.st_mtime_ns}".encode("utf-8")).hexdigest()[:20]
+    destination = os.path.join(_cache_dir(), key + ".glb")
+    if not os.path.isfile(destination):
+        _run_blender(_IMPORT_SCRIPT, [os.path.abspath(path), destination])
+        if not os.path.isfile(destination):
+            raise FbxError("Blender ran but did not produce a file.")
+    return destination
+
+
+def glb_to_fbx(glb_path: str, fbx_path: str, fps: float) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(fbx_path)) or ".", exist_ok=True)
+    _run_blender(_EXPORT_SCRIPT, [os.path.abspath(glb_path), os.path.abspath(fbx_path), repr(float(fps))])
+    if not os.path.isfile(fbx_path):
+        raise FbxError("Blender ran but did not produce a file.")

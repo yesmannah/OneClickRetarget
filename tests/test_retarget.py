@@ -1,0 +1,167 @@
+"""Pose alignment, the transfer itself and the error metric."""
+import numpy as np
+import pytest
+
+from conftest import sample
+from oneclickretarget.formats import load_character
+from oneclickretarget.mathutil import angle_between, normalize, qangle, qfrom_axis_angle, qinv, qmul
+from oneclickretarget.retarget import Options
+from oneclickretarget.session import Session
+from oneclickretarget.skeleton import Animation, forward_kinematics
+from oneclickretarget.verify import Report, verify_animations
+
+
+def make_session(source="alpha.glb", target="beta.glb", **options):
+    session = Session()
+    session.source = load_character(sample(source))
+    session.target = load_character(sample(target))
+    session.options = Options(**options)
+    assert session.build(), session.messages
+    return session
+
+
+def direction(positions, skeleton, start, end):
+    return normalize(positions[..., skeleton.index(end), :] - positions[..., skeleton.index(start), :])[0]
+
+
+def measure(session, pairs, samples=12):
+    report = Report()
+    verify_animations(session.retargeter, pairs, report, samples)
+    return report, {error.target_chain: error for error in report.chain_errors}
+
+
+def test_target_is_put_into_the_source_pose():
+    """alpha stands in an A-pose, beta was modelled in a T-pose. The retarget pose of beta has to be the A-pose."""
+    session = make_session()
+    source, target = session.source.skeleton, session.target.skeleton
+    source_pos, _, _ = forward_kinematics(source, source.ref_r)
+    before, _, _ = forward_kinematics(target, target.ref_r)
+    after, _, _ = forward_kinematics(target, session.retargeter.target_pose_r)
+    pairs = [("upperarm_l", "lowerarm_l", "LeftArm", "LeftForeArm"), ("lowerarm_r", "hand_r", "RightForeArm", "RightHand"),
+             ("thigh_l", "calf_l", "LeftUpLeg", "LeftLeg"), ("index_01_l", "index_02_l", "LeftHandIndex1", "LeftHandIndex2"),
+             ("clavicle_r", "upperarm_r", "RightShoulder", "RightArm"), ("neck_01", "head", "Neck", "Head")]
+    for s0, s1, t0, t1 in pairs:
+        wanted = direction(source_pos, source, s0, s1)
+        assert angle_between(wanted, direction(after, target, t0, t1)) < 1e-4, (t0, t1)
+    # the arms really were somewhere else before: 45 degrees
+    assert angle_between(direction(source_pos, source, "upperarm_l", "lowerarm_l"), direction(before, target, "LeftArm", "LeftForeArm")) == pytest.approx(45.0, abs=0.01)
+
+
+def test_t_pose_option():
+    session = make_session(use_t_pose=True)
+    for skeleton, pose, arm, leg in ((session.source.skeleton, session.retargeter.source_pose_r, ("upperarm_l", "lowerarm_l", "hand_l"), ("thigh_r", "calf_r", "foot_r")),
+                                     (session.target.skeleton, session.retargeter.target_pose_r, ("LeftArm", "LeftForeArm", "LeftHand"), ("RightUpLeg", "RightLeg", "RightFoot"))):
+        positions, _, _ = forward_kinematics(skeleton, pose)
+        for start, end in zip(arm[:-1], arm[1:]):
+            assert angle_between(direction(positions, skeleton, start, end), np.array([1.0, 0, 0])) < 1e-3
+        for start, end in zip(leg[:-1], leg[1:]):
+            assert angle_between(direction(positions, skeleton, start, end), np.array([0, -1.0, 0])) < 1e-3
+
+
+def test_every_animation_follows_the_source():
+    session = make_session()
+    pairs = [(animation, session.target.skeleton, session.retarget_animation(animation)[0]) for animation in session.source.animations]
+    report, errors = measure(session, pairs)
+    assert report.num_verified_animations == 4
+    assert len(errors) == 19
+    assert report.max_error_degrees < 0.01
+    assert errors["Spine"].ends_only and errors["Head"].ends_only
+    assert errors["LeftArm"].exact_comparison and errors["Neck"].exact_comparison  # the neck is bridged to the head
+
+
+def test_direction_pass_is_what_fixes_moved_bones():
+    """'Stretch' moves the left forearm bone. Copying rotations alone cannot follow that."""
+    session = make_session(match_bone_directions_per_frame=False)
+    stretch = next(animation for animation in session.source.animations if animation.name == "Stretch")
+    _, errors = measure(session, [(stretch, session.target.skeleton, session.retarget_animation(stretch)[0])], samples=30)
+    assert errors["LeftArm"].max_degrees > 3.0
+    assert errors["RightArm"].max_degrees < 0.01
+
+    session = make_session()
+    result, correction = session.retarget_animation(stretch)
+    _, errors = measure(session, [(stretch, session.target.skeleton, result)], samples=30)
+    assert errors["LeftArm"].max_degrees < 0.01
+    assert correction > 3.0
+
+
+def test_metric_reports_an_error_that_was_put_in():
+    session = make_session()
+    target = session.target.skeleton
+    wave = next(animation for animation in session.source.animations if animation.name == "Wave")
+    result, _ = session.retarget_animation(wave)
+
+    # turn the right forearm 5 degrees around an axis square to the bone, in every frame
+    bone = target.index("RightForeArm")
+    child = target.index("RightHand")
+    axis = np.cross(target.ref_t[child], [0.3, 0.2, 0.9])
+    spoiled = Animation("spoiled", result.fps, result.t.copy(), result.r.copy(), result.s.copy())
+    spoiled.r[:, bone] = qmul(spoiled.r[:, bone], qfrom_axis_angle(axis, 5.0))
+    _, errors = measure(session, [(wave, target, spoiled)])
+    assert errors["RightArm"].max_degrees == pytest.approx(5.0, abs=0.01)
+    assert errors["LeftArm"].max_degrees < 0.01
+
+    # "(ends)" chains: the last spine bone turns 7 degrees more than it should, growing over the clip
+    bone = target.index("Spine2")
+    spoiled = Animation("spoiled", result.fps, result.t.copy(), result.r.copy(), result.s.copy())
+    frames = result.num_frames
+    for frame in range(frames):
+        spoiled.r[frame, bone] = qmul(spoiled.r[frame, bone], qfrom_axis_angle([0, 0, 1], 7.0 * frame / (frames - 1)))
+    report, errors = measure(session, [(wave, target, spoiled)])
+    assert errors["Spine"].ends_only
+    assert errors["Spine"].max_degrees == pytest.approx(7.0, abs=0.01)
+    assert not report.within_tolerance and "NOT within tolerance" in report.to_string(1.0) and "FAIL Spine" in report.to_string(1.0)
+
+
+def test_chains_with_different_bone_counts_match_at_both_ends():
+    session = make_session()
+    retargeter = session.retargeter
+    spine = next(pair for pair in retargeter.pairs if pair.name == "Spine")
+    assert (len(spine.source_bones), len(spine.target_bones), spine.one_to_one) == (5, 3, False)
+    squat = next(animation for animation in session.source.animations if animation.name == "Squat")
+    out = retargeter.retarget(squat.t, squat.r, squat.s)
+    for source_bone, target_bone in ((spine.source_bones[0], spine.target_bones[0]), (spine.source_bones[-1], spine.target_bones[-1])):
+        source_turn = qmul(out["source_rot"][:, source_bone], qinv(retargeter.source_pose_rot[source_bone]))
+        target_turn = qmul(out["rot"][:, target_bone], qinv(retargeter.target_pose_rot[target_bone]))
+        assert qangle(source_turn, target_turn).max() < 1e-4
+    # the bone in between is somewhere between its neighbours, not a copy of either
+    middle = qmul(out["rot"][:, spine.target_bones[1]], qinv(retargeter.target_pose_rot[spine.target_bones[1]]))
+    first = qmul(out["source_rot"][:, spine.source_bones[0]], qinv(retargeter.source_pose_rot[spine.source_bones[0]]))
+    last = qmul(out["source_rot"][:, spine.source_bones[-1]], qinv(retargeter.source_pose_rot[spine.source_bones[-1]]))
+    assert qangle(middle, first).max() > 1.0 and qangle(middle, last).max() > 1.0
+
+
+def test_pelvis_travel_is_scaled_by_leg_length():
+    session = make_session()
+    retargeter = session.retargeter
+    walk = session.source.animations[0]
+    out = retargeter.retarget(walk.t, walk.r, walk.s)
+    source_travel = out["source_pos"][:, retargeter.source_pelvis] - retargeter.source_pose_pos[retargeter.source_pelvis]
+    target_travel = out["pos"][:, retargeter.target_pelvis] - retargeter.target_pose_pos[retargeter.target_pelvis]
+    assert np.abs(source_travel[:, 2]).max() > 1.0  # the walk really travels
+    assert np.allclose(target_travel, source_travel * retargeter.translation_scale, atol=1e-6)
+    # alpha is in metres with 0.84 m legs, beta in centimetres with 90 cm legs
+    assert retargeter.translation_scale == pytest.approx(107.2, abs=0.1)
+    # the result's local transforms reproduce the same world positions
+    positions, _, _ = forward_kinematics(session.target.skeleton, out["r"], out["t"], out["s"])
+    assert np.allclose(positions, out["pos"], atol=1e-6)
+
+
+def test_match_chain_bone_counts():
+    session = make_session(target="gamma.bvh")
+    arm = next(pair for pair in session.retargeter.pairs if pair.name == "LeftArm")
+    assert len(arm.source_bones) == len(arm.target_bones) == 3 and arm.one_to_one
+    assert any("Chain 'LeftArm': target has 4 bones, source has 3" in message for message in session.messages)
+
+    session = make_session(target="gamma.bvh", match_chain_bone_counts=False)
+    arm = next(pair for pair in session.retargeter.pairs if pair.name == "LeftArm")
+    assert len(arm.target_bones) == 4 and not arm.one_to_one
+
+
+def test_unmapped_chains_are_reported():
+    session = make_session(source="gamma.bvh", target="beta.glb")
+    assert set(session.retargeter.unmapped_target_chains) == {side + finger for side in ("Left", "Right") for finger in ("Thumb", "Index", "Middle", "Ring", "Pinky")}
+    animation = session.source.animations[0]
+    report = Report(success=True, unmapped_target_chains=list(session.retargeter.unmapped_target_chains))
+    verify_animations(session.retargeter, [(animation, session.target.skeleton, session.retarget_animation(animation)[0])], report)
+    assert not report.within_tolerance
+    assert "some target chains are unmapped" in report.to_string(1.0)

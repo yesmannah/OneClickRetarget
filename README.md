@@ -1,0 +1,212 @@
+# One Click Retarget Standalone
+
+A desktop program that retargets skeletal animations from one character to another without any manual rig setup, and without a game engine. Pick a source character and a target character: the program finds the body parts of both, puts the target into the source's pose, plays the source's animations on the target live, exports them, and measures how closely the result follows the source.
+
+It is a from-scratch port of the Unreal Engine plugin [One Click Retarget](https://github.com/yesmannah/OneClickRetarget). The plugin drives Unreal's IK Retargeter; this program does the math itself, so it needs neither Unreal nor any other engine.
+
+![The One Click Retarget window: the source character on the left plays an animation and the target on the right follows it](docs/preview.png)
+
+Bipeds only. glTF / GLB and BVH are read and written directly; FBX goes through Blender (see [File formats](#file-formats)).
+
+## Running it
+
+**Packaged program (Windows):** start `OneClickRetarget.exe` in the `OneClickRetarget` folder. Nothing has to be installed. (The folder is produced by the build step below; it is not stored in the repository.)
+
+**From source (Windows, macOS, Linux):** Python 3.10 or newer.
+
+```
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt        (macOS / Linux: .venv/bin/pip)
+.venv\Scripts\python -m oneclickretarget
+```
+
+On Windows, `run.bat` does the last line for you.
+
+To try it straight away, load `samples/alpha.glb` as the source and `samples/beta.glb` as the target.
+
+## Usage
+
+1. **Source** and **Target**: press **Browse...** for each, or drop files on the window (the first becomes the source, the second the target). If they ended up the wrong way round, press **Swap Source / Target**.
+2. The preview shows both characters side by side, source on the left, target on the right. The source stands in its own **reference pose**, and the target is automatically put into **the same pose** (if the source is in an A-pose, a target modelled in a T-pose becomes an A-pose too).
+3. The list on the left shows **only the animations of the source**. Click one and the source plays it while the target follows live. **Add Animation Files...** loads more animations for the source from other files that use the same bone names (one BVH or FBX per animation, for example).
+4. Select the animations to save (Ctrl or Shift for several, Ctrl+A for all) and press **Retarget N Animations...**
+5. Choose the folder, the Prefix / Suffix and the format, and press **Export**. One file per animation is written, named Prefix + animation name + Suffix. Each file holds the target character with that one animation.
+6. The log at the bottom shows the result and the measured error per chain.
+
+About the preview:
+
+- Left drag orbits, right drag pans, the wheel zooms, a double click resets the view.
+- `Stay in Place` keeps animations that walk away in view. It does not affect the saved animations.
+- `Bones` draws the skeletons as lines (source orange, target blue). Characters without a mesh (BVH) are always drawn this way.
+- `Mesh` shows or hides the meshes (glTF and FBX characters).
+- The two characters are shown at the same scale. When their sizes are more than three times apart the files are clearly in different units (metres and centimetres), and each is shown at the same height instead.
+- The preview shows exactly what gets exported; the same code computes both.
+
+### When detection is wrong: picking bones by hand
+
+Open **Source Bones** / **Target Bones** and turn on **Pick Bones By Hand**. That character is then retargeted with the bones you choose instead of the detected ones. Turning it on fills in whatever the detection found, so you only change the wrong ones in the drop-downs. The preview is rebuilt on every change.
+
+| Field | Bone to choose |
+| --- | --- |
+| Pelvis | The hip bone the spine and both legs hang off |
+| Chest | The last spine bone, the one the neck and both arms are attached to. Bones between the pelvis and this bone become the spine |
+| Head | The head bone (optional). Bones between the chest and the head become the neck |
+| Left / Right Upper Arm | The first bone of the arm (the shoulder joint, not the collar bone). Bones between the chest and this bone become the clavicle |
+| Left / Right Hand | The wrist bone |
+| Left / Right Thigh | The first bone of the leg |
+| Left / Right Foot | The ankle bone, or the toe bone if the toes should follow too |
+
+An end bone (hand, foot, chest, head) has to be below its start bone in the hierarchy; otherwise the log names the bone that is the problem, for example `Left Hand 'RightHand' has to be a bone below Left Upper Arm 'LeftArm' in the bone hierarchy`. Fingers are still found by name below the hand bone. Changing a character resets its picks.
+
+## Options
+
+| Option | Default | Description |
+| --- | --- | --- |
+| Use T Pose | off | Off: the source keeps its reference pose and the target is matched to it. On: both characters are put into a T-pose (arms straight out, legs straight down) before retargeting |
+| Exact Bone Alignment | on | For chains with the same number of bones, align every bone to its source bone and copy rotations one to one |
+| Match Chain Bone Counts | on | When the same chain has a short extra bone at its end on one side only (an arm that ends at a hand tip, tail at most 25% of the chain length), cut the longer chain so the bone counts match |
+| Match Bone Directions Per Frame | on | In every frame, turn the bones of those chains until they point exactly like the source. Needed when the source animation has translation or scale keys on bones, and for a single target bone that stands for several source bones |
+| Key All Bones | on | Write keys for bones that do not move too |
+| Verify | on | Read the exported files back and measure the error |
+| Samples Per Animation | 12 | Number of poses compared per animation |
+| Tolerance Degrees | 1.0 | Anything above this angle is marked FAIL |
+| Prefix / Suffix | none / `_RTG` | Text added in front of and behind the resulting names (asked for when exporting) |
+
+## File formats
+
+| Format | Read | Write | Notes |
+| --- | --- | --- | --- |
+| glTF `.glb` / `.gltf` | yes | yes (`.glb`) | Skeleton, all animations, meshes for display. Writing keeps the target file as it is (meshes, materials, skin) and replaces only its animations |
+| BVH `.bvh` | yes | yes | Skeleton and one animation per file, no mesh |
+| FBX `.fbx` | through Blender | through Blender | Needs [Blender](https://www.blender.org) installed. The program starts it in the background to convert FBX to glTF when reading and glTF to FBX when writing. The first load of a file takes a few seconds; conversions are cached |
+
+Any target can be written in any format, whatever it was loaded from.
+
+FBX is a closed format; reading it reliably needs Autodesk's SDK or a complete reimplementation, and Blender already has one. Blender is found automatically in its usual install folder; set the environment variable `OCR_BLENDER` to the path of the Blender executable to use a particular one. An FBX written this way has been through Blender's importer and exporter: bone orientations follow Blender's conventions and animations start at frame 1. The motion is the same (see the measurements below). All FBX code lives in `oneclickretarget/io_fbx.py`.
+
+Conventions: the program works with Y up, the character facing +Z. A file that uses Z as its up axis is stood upright automatically, and a character whose bone names (`left` / `right`, `_l` / `_r`, `.L` / `.R`) show that it faces the other way is turned around. Neither changes the exported data: files are written in their own space.
+
+## Reading the result log
+
+```
+Verified 4 animations (measured on the files read back from disk).
+Error on the 19 measured chains (17 bone by bone, 2 at their ends): mean 0.000 deg, max 0.005 deg (tolerance 1.00 deg).
+VERDICT: every measured chain follows the source within the tolerance.
+   ok  LeftArm                  <- LeftArm                  mean   0.000  max   0.004
+   ok  Neck                     <- Neck                     mean   0.000  max   0.000
+   ok  Spine                    <- Spine                    mean   0.000  max   0.000  (ends)
+```
+
+- Lines without a marker: chains with **the same number of bones** on source and target. The direction of every single bone was compared with the source.
+- `(ends)`: chains with **a different number of bones, or a single bone**. There is no partner to compare directions with, so the first and the last bone of the chain are checked to **rotate exactly as far** as on the source over the animation. The bones in between have nothing to be compared with. If the target chain is a single bone, it is compared with the first source bone.
+- `ok` / `FAIL`: whether the chain is within the tolerance. The VERDICT is made from all measured chains.
+- `Chain 'LeftArm': target has 4 bones, source has 3. The target chain now ends at ...`: Match Chain Bone Counts cut the longer chain; the bone that was cut off keeps its own pose.
+- `Unmapped`: target chains that **do not move** because the source has no matching chain (a source without finger bones, a target with fingers).
+- `... points 79 degrees away from the source bone ...`: while putting the target into the source's pose, a bone was so far off its partner that it is probably not the same body part. It was left alone. Check the detected bones.
+
+**What the measurement does and does not tell you.** It is made on the exported files after reading them back, so it covers the whole path including writing. It tells you the result follows the source *for the chains that were detected*. It cannot tell you that the chains were detected correctly: if the program took a face bone for the head, the "head" still follows the source and is reported as ok. Look at the preview before exporting.
+
+## Measured results
+
+Sample characters from `samples/` (made by `tools/make_sample_rigs.py`), all four animations, 12 poses per animation, measured on the files read back from disk:
+
+| Source → Target | Written as | Chains measured | Largest error |
+| --- | --- | --- | --- |
+| alpha → beta | GLB | 17 bone by bone + 2 ends | 0.005 deg |
+| alpha → beta | FBX (through Blender 3.6) | 17 bone by bone + 2 ends | 0.005 deg |
+| alpha → beta | BVH | 17 bone by bone + 2 ends | under 0.02 deg |
+| alpha → gamma | BVH | 7 bone by bone + 2 ends | 0.004 deg |
+| gamma → beta | GLB | 7 bone by bone + 2 ends, 10 finger chains unmapped | 0.000 deg |
+| alpha → beta, Match Bone Directions Per Frame off | GLB | 17 + 2 | **6.602 deg, FAIL** (left arm: the `Stretch` animation moves the forearm bone; neck 3.9 deg: one target neck bone for two source bones) |
+| alpha → beta, Match Chain Bone Counts off | GLB | 7 bone by bone + 12 ends | 0.007 deg (the ten finger chains can no longer be compared bone by bone) |
+| alpha → Blender human meta-rig (159 bones), head picked by hand | FBX | 7 bone by bone + 3 ends | 0.004 deg |
+
+- alpha: A-pose, metres, Unreal style names, root bone, 5 spine bones, 2 neck bones, fingers.
+- beta: T-pose, centimetres, different names, no root bone, 3 spine bones, 1 neck bone, fingers with an extra tip bone.
+- gamma: BVH, meaningless bone names (`node_07`), 4 spine bones, no fingers.
+
+Checked independently in Blender 3.6: the source and the exported GLB and FBX files were imported, Blender evaluated both animations, and the world space directions of nine matching bone pairs (arms, legs, foot, neck, finger, clavicle) were compared on every frame of `Walk`, `Squat` and `Stretch`. Largest difference: 0.0000 deg. The pelvis travelled 150.09 cm for a 1.4 m walk, which is the leg length ratio of the two characters (1.072).
+
+What was **not** tested: real production characters. The samples are synthetic, and the Blender meta-rig is the only skeleton here that was not made for this program. On that one, automatic detection found the pelvis, spine, clavicles, arms and legs, but took the `face` bone for the head (no bone in it is called "head") and found no fingers (they hang off palm bones, not off the hand). The head was fixed by picking it by hand. The Unreal mannequins have not been tried in this program.
+
+## The limits of "exactly the same"
+
+- **Chains with the same number of bones** (most arms, legs and fingers) match the source bone directions to within a few thousandths of a degree.
+- **Chains with different bone counts** (a spine of 3 vs. 5 bones) take the source rotation at the same relative position along the chain. The first and the last bone rotate exactly like the source, so chest and head point the same way, but the curve of the spine in between can differ.
+- When **the target chain is a single bone and the source chain has several** (two neck bones onto one), and the chain that follows (the head) exists on both sides, the direction from "neck start" to "head start" is matched to the source in every frame.
+- If the characters have **different proportions**, the absolute positions of hands and feet differ even when the directions match. A character with shorter arms reaches less far in the same pose, and feet can slide or float a little. There is no IK in this version (see below).
+- Pelvis height and travel distance are scaled by the ratio of the leg lengths.
+- Parts the source does not have stay `Unmapped` and keep their pose.
+- Skeletons that are not shaped like a biped (quadrupeds, creatures), or that carry large extra bone branches such as wings or tails, can fail the automatic setup or be detected wrongly. Check the preview, and pick the bones by hand if needed.
+- Both characters are assumed to stand upright in their reference pose.
+
+## Differences from the Unreal plugin
+
+| | Unreal plugin | This program |
+| --- | --- | --- |
+| Retarget math | The engine's IK Retargeter (FK chains op, pelvis op, root motion op) | Written from scratch: world space rotation transfer relative to the aligned retarget poses. Results are close to, but not identical with, the plugin's |
+| IK (hand and foot positions) | Optional `Enable IK` | **Not available.** Directions match, positions depend on proportions |
+| Known skeletons | The engine recognises UE mannequins, Mixamo and others by name first; the hierarchy search is the fallback | Only the hierarchy search (ported from the plugin), plus one addition: a bone named `toe` / `ball` wins over a heel helper bone |
+| Pose alignment of chains with different bone counts | The engine's auto-align | Each target bone is lined up with the source bone at the same place along the chain |
+| Per-frame direction pass | A second pass over the exported animation; the preview does not show it | Part of the transfer itself, so the preview and the export are the same |
+| Pelvis translation | Scaled by the engine's pelvis op | Scaled by leg length (thigh + shin) |
+| Root motion | Root motion op; can generate root motion from the pelvis when the source has no root bone | A root bone above the pelvis follows the source's root bone. When the source has none, the target's root stays still and the pelvis carries the movement |
+| IK helper bones (`ik_foot_l`, ...) | Pinned to the bones they shadow | Left in their reference pose |
+| Feet kept flat by the engine's templates | For known skeletons | Not available; feet are aligned to the source like any other bone |
+| Curves, morph targets, montages, notifies | Carried over by the engine | Bone animation only |
+| Verification | On the exported animation assets | On the exported files after reading them back |
+| File formats | Unreal assets | glTF, GLB, BVH; FBX through Blender |
+| Viewport transforms for the two characters | `Source Transform` / `Target Transform` | Fixed side by side placement; orbit camera |
+| Output options | Overwrite Existing, Keep Retarget Assets, Save Assets, Include Referenced Assets | Not applicable; existing files are replaced |
+
+## Command line
+
+The same job without the window:
+
+```
+python -m oneclickretarget SOURCE TARGET -o OUTPUT_FOLDER [--format glb|bvh|fbx] [--animations Walk Wave] [--prefix P] [--suffix S]
+python -m oneclickretarget SOURCE TARGET --info
+python -m oneclickretarget SOURCE TARGET -o OUT --target-bones head=spine.006 left_foot=toe.L right_foot=toe.R
+python -m oneclickretarget --help
+```
+
+`--info` prints the detected chains of both characters and stops. `--source-bones` / `--target-bones` pick bones by hand; keys that are not given are filled from detection.
+
+From Python:
+
+```python
+from oneclickretarget.formats import load_character
+from oneclickretarget.session import Session
+
+session = Session()
+session.source = load_character("samples/alpha.glb")
+session.target = load_character("samples/beta.glb")
+report = session.export(session.source.animations, "Retargeted")
+print(report.to_string(session.options.tolerance_degrees))
+```
+
+## How it works
+
+1. Both files are read into the same form: a bone hierarchy with a reference pose, and animations as local transforms per frame.
+2. The pelvis, spine, neck, head, clavicles, arms and legs of each character are found from the shape of its bone hierarchy (which bone has a branch rising up and two hanging down, which branches reach far out to the side, and so on), or built from the bones picked by hand. Fingers are found by name (thumb / index / middle / ring / pinky) below the hand.
+3. Chains are mapped by **exact name only**: `LeftArm` to `LeftArm`.
+4. The target's retarget pose is turned until every mapped chain points like the source's. This is where the difference between an A-pose and a T-pose disappears.
+5. For every frame, each source bone's world space rotation since its retarget pose is applied to the matching target bone. Chains with equal bone counts copy bone by bone; others take the rotation at the same relative position along the chain. The pelvis moves like the source's, scaled by leg length.
+6. The result is written, read back, and the difference in bone directions between source and result is measured.
+
+Code map: `characterizer.py` (step 2), `retarget.py` (steps 3 to 5), `verify.py` (step 6), `io_gltf.py` / `io_bvh.py` / `io_fbx.py` (files), `session.py` (the whole job), `app.py` and `viewport.py` (window), `cli.py` (command line).
+
+## Development
+
+```
+.venv\Scripts\pip install -r requirements-dev.txt
+.venv\Scripts\python -m pytest tests                  (43 tests: math, detection, pose alignment, transfer, error metric, files, window)
+.venv\Scripts\python tools\make_sample_rigs.py        (regenerates samples/)
+.venv\Scripts\python -m PyInstaller --noconfirm --windowed --name OneClickRetarget --exclude-module tkinter run.py
+```
+
+The last line builds `dist/OneClickRetarget/OneClickRetarget.exe`.
+
+## License
+
+MIT License. Free to use, modify and distribute; see [LICENSE](LICENSE) for details. The sample characters in `samples/` are generated by this repository's own script and are covered by the same license.

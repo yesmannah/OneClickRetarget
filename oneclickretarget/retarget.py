@@ -1,0 +1,475 @@
+"""The retargeter: pose alignment and per-frame transfer of an animation from a source to a target skeleton.
+
+The Unreal plugin drives the engine's IK Retargeter. That is not available here, so the transfer is done
+directly, in the world space both characters share:
+
+1. Both characters stand in a "retarget pose". The source keeps its reference pose; the target's reference pose
+   is turned until its chains point like the source's (this removes an A-pose / T-pose difference).
+2. For every frame, each mapped source bone has turned by some world space rotation since its retarget pose.
+   The matching target bone is turned by the same rotation from its own retarget pose.
+3. Chains with the same bone count copy bone by bone. Chains with different counts take the source rotation at
+   the same relative position along the chain, so the first and the last bone always match the source.
+4. The pelvis moves like the source pelvis, scaled by the ratio of the leg lengths.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from .characterizer import Definition
+from .mathutil import angle_between, normalize, qbetween, qinv, qmul, qnormalize, qrot, qslerp
+from .skeleton import Skeleton, forward_kinematics
+
+# the part cut off by "Match Chain Bone Counts" may be at most this much of the chain's length
+MAX_TAIL_FRACTION = 0.25
+# pose alignment: beyond this the two bones are probably not the same body part
+MAX_ALIGN_DEGREES = 60.0
+# per-frame direction pass: beyond this it is not a leftover of moved or scaled bones
+MAX_FRAME_CORRECTION_DEGREES = 30.0
+
+
+@dataclass
+class Options:
+    """The defaults are meant to work without touching anything. Same meaning as in the Unreal plugin."""
+
+    use_t_pose: bool = False
+    exact_bone_alignment: bool = True
+    match_chain_bone_counts: bool = True
+    match_bone_directions_per_frame: bool = True
+    key_all_bones: bool = True
+    verify: bool = True
+    samples_per_animation: int = 12
+    tolerance_degrees: float = 1.0
+    prefix: str = ""
+    suffix: str = "_RTG"
+
+
+@dataclass
+class Segment:
+    """Two bones on each skeleton whose connecting line should point the same way."""
+
+    source_from: int
+    source_to: int
+    target_from: int
+    target_to: int
+    limited: bool = True  # skip corrections that are implausibly large
+
+
+@dataclass
+class ChainPair:
+    name: str
+    source_bones: list[int]
+    target_bones: list[int]
+    one_to_one: bool = False
+    bridged: bool = False
+    # for interpolated chains: where each bone sits along its chain, 0 at the start and 1 at the end
+    source_params: np.ndarray | None = None
+    target_params: np.ndarray | None = None
+    # what gets aligned in the retarget pose and (when one_to_one or bridged) corrected per frame
+    segments: list[Segment] = field(default_factory=list)
+
+
+class RetargetError(Exception):
+    pass
+
+
+def _chain_lengths(positions: np.ndarray, bones: list[int]) -> np.ndarray:
+    if len(bones) < 2:
+        return np.zeros(0)
+    return np.linalg.norm(positions[bones[1:]] - positions[bones[:-1]], axis=-1)
+
+
+def _chain_params(positions: np.ndarray, bones: list[int]) -> np.ndarray:
+    lengths = _chain_lengths(positions, bones)
+    total = float(lengths.sum())
+    if len(bones) == 1:
+        return np.zeros(1)
+    if total <= 1e-9:
+        return np.linspace(0.0, 1.0, len(bones))
+    return np.concatenate([[0.0], np.cumsum(lengths) / total])
+
+
+class Retargeter:
+    """Built once per source/target pair; retarget() can then be called for any number of frames."""
+
+    def __init__(
+        self,
+        source: Skeleton,
+        target: Skeleton,
+        source_definition: Definition,
+        target_definition: Definition,
+        options: Options | None = None,
+    ) -> None:
+        self.source = source
+        self.target = target
+        self.options = options or Options()
+        self.messages: list[str] = []
+        self.unmapped_target_chains: list[str] = []
+        self.pairs: list[ChainPair] = []
+
+        # chains as bone index lists; the definitions themselves are left untouched
+        self.source_chains = self._resolve_chains(source, source_definition)
+        self.target_chains = self._resolve_chains(target, target_definition)
+        self.source_pelvis = source.index(source_definition.pelvis)
+        self.target_pelvis = target.index(target_definition.pelvis)
+        if self.source_pelvis < 0 or self.target_pelvis < 0:
+            raise RetargetError("Both characters need a pelvis bone.")
+
+        self.source_pose_r = source.ref_r.copy()
+        self.target_pose_r = target.ref_r.copy()
+
+        if self.options.exact_bone_alignment and self.options.match_chain_bone_counts:
+            self._match_chain_bone_counts()
+        self._map_chains()
+        if not self.pairs:
+            raise RetargetError(
+                "No chain of the target could be matched to a chain of the source. "
+                "These two skeletons are too different to retarget automatically."
+            )
+
+        if self.options.use_t_pose:
+            self.source_pose_r = self._apply_t_pose(source, self.source_chains, self.source_pelvis, self.source_pose_r)
+            self.target_pose_r = self._apply_t_pose(target, self.target_chains, self.target_pelvis, self.target_pose_r)
+            self.note("Both characters were put into a T-pose (arms out to the side, legs straight down) as their common starting pose.")
+        else:
+            self.note("The source keeps its reference pose. The target was turned into the same pose as its starting point.")
+
+        self._build_segments()
+        self._align_target_pose()
+        self._finish_setup()
+
+    # ------------------------------------------------------------------ setup
+
+    def note(self, message: str) -> None:
+        self.messages.append(message)
+
+    def warn(self, message: str) -> None:
+        self.messages.append("WARNING: " + message)
+
+    @staticmethod
+    def _resolve_chains(skeleton: Skeleton, definition: Definition) -> dict[str, list[int]]:
+        chains: dict[str, list[int]] = {}
+        for chain in definition.chains:
+            bones = skeleton.chain_bones(chain.start, chain.end)
+            if bones and chain.name not in chains:
+                chains[chain.name] = bones
+        return chains
+
+    def _match_chain_bone_counts(self) -> None:
+        """A leg that ends at the ankle on one skeleton and at the toes on the other is the same leg with one bone
+        more. When the extra bones are only a short tail, the longer chain is cut so every bone gets a partner."""
+        source_pos, _, _ = forward_kinematics(self.source, self.source.ref_r)
+        target_pos, _, _ = forward_kinematics(self.target, self.target.ref_r)
+        for name, target_bones in self.target_chains.items():
+            source_bones = self.source_chains.get(name)
+            if not source_bones or len(source_bones) == len(target_bones) or min(len(source_bones), len(target_bones)) < 2:
+                continue
+            target_is_longer = len(target_bones) > len(source_bones)
+            longer = target_bones if target_is_longer else source_bones
+            keep = min(len(source_bones), len(target_bones))
+            lengths = _chain_lengths(target_pos if target_is_longer else source_pos, longer)
+            total = float(lengths.sum())
+            kept = float(lengths[: keep - 1].sum())
+            if total <= 1e-9 or 1.0 - kept / total > MAX_TAIL_FRACTION:
+                continue
+            skeleton = self.target if target_is_longer else self.source
+            (self.target_chains if target_is_longer else self.source_chains)[name] = longer[:keep]
+            long_side, short_side = ("target", "source") if target_is_longer else ("source", "target")
+            self.note(
+                f"Chain '{name}': {long_side} has {len(longer)} bones, {short_side} has {keep}. The {long_side} chain now ends at "
+                f"'{skeleton.names[longer[keep - 1]]}' so every bone has a partner ('{skeleton.names[longer[keep]]}' and below keep their own pose)."
+            )
+
+    def _map_chains(self) -> None:
+        """Chains are mapped by exact name only. Fuzzy matching causes accidents such as toes attached to fingers."""
+        for name, target_bones in self.target_chains.items():
+            source_bones = self.source_chains.get(name)
+            if not source_bones:
+                self.unmapped_target_chains.append(name)
+                continue
+            self.pairs.append(ChainPair(name, list(source_bones), list(target_bones)))
+        # parents first: turning a bone moves everything below it
+        self.pairs.sort(key=lambda pair: pair.target_bones[0])
+        if self.unmapped_target_chains:
+            self.warn(
+                f"{len(self.unmapped_target_chains)} target chains have no counterpart on the source and will stay in their "
+                f"retarget pose: {', '.join(self.unmapped_target_chains)}."
+            )
+
+    @staticmethod
+    def _apply_t_pose(skeleton: Skeleton, chains: dict[str, list[int]], pelvis: int, pose_r: np.ndarray) -> np.ndarray:
+        """Arms and fingers straight out to the side, legs straight down. Returns the new local rotations."""
+        pose_r = pose_r.copy()
+        pos, _, _ = forward_kinematics(skeleton, pose_r)
+        centre_x = pos[pelvis, 0]
+        posed: list[tuple[int, list[int], np.ndarray, int]] = []
+        for name, bones in chains.items():
+            left = name.startswith("Left")
+            if not left and not name.startswith("Right"):
+                continue
+            part = name[4:] if left else name[5:]
+            if len(bones) < 2 or part not in ("Arm", "Leg", "Index", "Middle", "Ring", "Pinky"):
+                continue
+            if part == "Leg":
+                # thigh and shin only: the foot keeps pointing forward
+                direction = np.array([0.0, -1.0, 0.0])
+                segments = min(2, len(bones) - 1)
+            else:
+                # out to whichever side the arm is on
+                side_x = pos[bones[-1], 0] - centre_x
+                sign = (1.0 if left else -1.0) if abs(side_x) < 1e-4 else np.sign(side_x)
+                direction = np.array([sign, 0.0, 0.0])
+                segments = len(bones) - 1
+            posed.append((bones[0], bones, direction, segments))
+        posed.sort(key=lambda item: item[0])
+        for _key, bones, direction, segments in posed:
+            for index in range(segments):
+                pos, rot, _ = forward_kinematics(skeleton, pose_r)
+                current, valid = normalize(pos[bones[index + 1]] - pos[bones[index]])
+                if not valid or float(np.dot(current, direction)) > 0.9999995:
+                    continue
+                Retargeter._turn_bone(skeleton, pose_r, rot, bones[index], qbetween(current, direction))
+        return pose_r
+
+    @staticmethod
+    def _turn_bone(skeleton: Skeleton, pose_r: np.ndarray, global_rot: np.ndarray, bone: int, world_turn: np.ndarray) -> None:
+        """Turns one bone by a world space rotation, by changing its local rotation in pose_r."""
+        parent = int(skeleton.parents[bone])
+        parent_rot = skeleton.world_rot if parent < 0 else global_rot[parent]
+        new_global = qmul(world_turn, global_rot[bone])
+        pose_r[bone] = qnormalize(qmul(qinv(parent_rot), new_global))
+
+    def _find_next_pair(self, pair: ChainPair) -> ChainPair | None:
+        """The mapped chain that hangs directly off the end of this one on both skeletons."""
+        source_end = pair.source_bones[-1]
+        target_end = pair.target_bones[-1]
+        for other in self.pairs:
+            if other is pair:
+                continue
+            if self.source.parents[other.source_bones[0]] == source_end and self.target.parents[other.target_bones[0]] == target_end:
+                return other
+        return None
+
+    def _build_segments(self) -> None:
+        source_pos, _, _ = forward_kinematics(self.source, self.source_pose_r)
+        target_pos, _, _ = forward_kinematics(self.target, self.target_pose_r)
+        exact = self.options.exact_bone_alignment
+        num_exact = 0
+        for pair in self.pairs:
+            source_bones, target_bones = pair.source_bones, pair.target_bones
+            pair.source_params = _chain_params(source_pos, source_bones)
+            pair.target_params = _chain_params(target_pos, target_bones)
+
+            if len(target_bones) == 1:
+                # A chain of one bone has no direction of its own, but it has one towards the chain that hangs off
+                # it (neck -> head, clavicle -> upper arm). On the source the same stretch runs from the first bone
+                # of the chain to the first bone of the matching next chain.
+                pair.one_to_one = len(source_bones) == 1
+                following = self._find_next_pair(pair) if exact else None
+                if following is not None:
+                    pair.bridged = len(source_bones) > 1
+                    pair.segments.append(
+                        Segment(source_bones[0], following.source_bones[0], target_bones[0], following.target_bones[0], limited=not pair.bridged)
+                    )
+                continue
+
+            if exact and len(source_bones) == len(target_bones):
+                pair.one_to_one = True
+                num_exact += 1
+                for index in range(len(target_bones) - 1):
+                    pair.segments.append(Segment(source_bones[index], source_bones[index + 1], target_bones[index], target_bones[index + 1]))
+                continue
+
+            # different bone counts: each target bone is lined up with the source bone at the same place along the chain
+            if len(source_bones) < 2:
+                continue
+            for index in range(len(target_bones) - 1):
+                middle = 0.5 * (pair.target_params[index] + pair.target_params[index + 1])
+                at = int(np.clip(np.searchsorted(pair.source_params, middle, side="right") - 1, 0, len(source_bones) - 2))
+                pair.segments.append(Segment(source_bones[at], source_bones[at + 1], target_bones[index], target_bones[index + 1]))
+        if exact:
+            self.note(f"{num_exact} chains have the same bone count on both skeletons and were aligned bone by bone.")
+
+    def _align_target_pose(self) -> None:
+        """Turns the target's retarget pose until every segment points like its source segment."""
+        source_pos, _, _ = forward_kinematics(self.source, self.source_pose_r)
+        for pair in self.pairs:
+            for segment in pair.segments:
+                target_pos, target_rot, _ = forward_kinematics(self.target, self.target_pose_r)
+                source_dir, source_ok = normalize(source_pos[segment.source_to] - source_pos[segment.source_from])
+                target_dir, target_ok = normalize(target_pos[segment.target_to] - target_pos[segment.target_from])
+                if not source_ok or not target_ok:
+                    continue
+                degrees = float(angle_between(source_dir, target_dir))
+                if degrees < 0.001:
+                    continue
+                if degrees > MAX_ALIGN_DEGREES:
+                    self.warn(
+                        f"Chain '{pair.name}': '{self.target.names[segment.target_from]}' points {degrees:.0f} degrees away from the source bone "
+                        f"'{self.source.names[segment.source_from]}'. That is too far to be the same body part, so it was left as it is. "
+                        "Check the detected bones (Pick Bones By Hand)."
+                    )
+                    continue
+                self._turn_bone(self.target, self.target_pose_r, target_rot, segment.target_from, qbetween(target_dir, source_dir))
+
+    def _finish_setup(self) -> None:
+        self.source_pose_pos, self.source_pose_rot, _ = forward_kinematics(self.source, self.source_pose_r)
+        self.target_pose_pos, self.target_pose_rot, self.target_pose_scale = forward_kinematics(self.target, self.target_pose_r)
+
+        # pelvis travel is scaled by leg length, which keeps the feet from sliding
+        source_leg = self._leg_length(self.source_chains, self.source_pose_pos)
+        target_leg = self._leg_length(self.target_chains, self.target_pose_pos)
+        if source_leg > 1e-9 and target_leg > 1e-9:
+            self.translation_scale = target_leg / source_leg
+        else:
+            source_height = np.ptp(self.source_pose_pos[:, 1])
+            target_height = np.ptp(self.target_pose_pos[:, 1])
+            self.translation_scale = float(target_height / source_height) if source_height > 1e-9 else 1.0
+        self.note(f"Pelvis movement is scaled by {self.translation_scale:.3f} (target leg length / source leg length).")
+
+        # root motion: a "Root" chain is the bone above the pelvis
+        self.root_pair = next((pair for pair in self.pairs if pair.name == "Root"), None)
+        if self.root_pair is None and "Root" in self.target_chains:
+            self.note("The source has no root bone above the pelvis: the target's root bone stays still and the pelvis carries all movement.")
+
+    @staticmethod
+    def _leg_length(chains: dict[str, list[int]], positions: np.ndarray) -> float:
+        lengths = []
+        for name in ("LeftLeg", "RightLeg"):
+            bones = chains.get(name)
+            if bones and len(bones) >= 3:
+                lengths.append(float(_chain_lengths(positions, bones[:3]).sum()))
+        return float(np.mean(lengths)) if lengths else 0.0
+
+    @property
+    def num_mapped_chains(self) -> int:
+        return len(self.pairs)
+
+    # ---------------------------------------------------------------- runtime
+
+    def retarget(self, source_t: np.ndarray, source_r: np.ndarray, source_s: np.ndarray | None = None) -> dict[str, np.ndarray]:
+        """Transfers source local transforms [F, B_source, ...] to the target.
+
+        Returns local 't', 'r', 's' [F, B_target, ...], the target's global 'pos' and 'rot', the source's global
+        'source_pos', 'source_rot' and 'source_scale', and 'largest_correction' (degrees) of the per-frame direction pass.
+        """
+        source, target = self.source, self.target
+        source_r = np.asarray(source_r, dtype=np.float64)
+        if source_r.ndim == 2:
+            source_r = source_r[None]
+            source_t = np.asarray(source_t)[None]
+            source_s = None if source_s is None else np.asarray(source_s)[None]
+        frames = source_r.shape[0]
+        source_pos, source_rot, source_scale = forward_kinematics(source, source_r, source_t, source_s)
+
+        def delta(source_bone: int) -> np.ndarray:
+            """World space rotation of a source bone since the retarget pose, per frame."""
+            return qmul(source_rot[:, source_bone], qinv(self.source_pose_rot[source_bone]))
+
+        # where every driven target bone has to point, in world space
+        wanted_rot: dict[int, np.ndarray] = {}
+        wanted_pos: dict[int, np.ndarray] = {}
+
+        wanted_rot[self.target_pelvis] = qmul(delta(self.source_pelvis), self.target_pose_rot[self.target_pelvis])
+        wanted_pos[self.target_pelvis] = self.target_pose_pos[self.target_pelvis] + self.translation_scale * (
+            source_pos[:, self.source_pelvis] - self.source_pose_pos[self.source_pelvis]
+        )
+        if self.root_pair is not None:
+            source_root = self.root_pair.source_bones[0]
+            target_root = self.root_pair.target_bones[0]
+            wanted_pos[target_root] = self.target_pose_pos[target_root] + self.translation_scale * (
+                source_pos[:, source_root] - self.source_pose_pos[source_root]
+            )
+
+        for pair in self.pairs:
+            if pair.one_to_one:
+                for source_bone, target_bone in zip(pair.source_bones, pair.target_bones):
+                    wanted_rot[target_bone] = qmul(delta(source_bone), self.target_pose_rot[target_bone])
+                continue
+            deltas = [delta(bone) for bone in pair.source_bones]
+            for index, target_bone in enumerate(pair.target_bones):
+                param = float(pair.target_params[index])
+                if len(deltas) == 1 or param <= 0.0:
+                    turn = deltas[0]
+                elif param >= 1.0:
+                    turn = deltas[-1]
+                else:
+                    at = int(np.clip(np.searchsorted(pair.source_params, param, side="right") - 1, 0, len(deltas) - 2))
+                    span = pair.source_params[at + 1] - pair.source_params[at]
+                    alpha = 0.0 if span <= 1e-12 else (param - pair.source_params[at]) / span
+                    turn = qslerp(deltas[at], deltas[at + 1], alpha)
+                wanted_rot[target_bone] = qmul(turn, self.target_pose_rot[target_bone])
+
+        # The transfer copies rotations. A source animation that also moves or scales its bones bends its limbs
+        # without any rotation, and a bridged bone stands for several source bones. Turn those bones by the
+        # remaining angle so each one points exactly like its source stretch. Bones further down keep the world
+        # orientation they were given, so nothing else moves.
+        largest_correction = 0.0
+        if self.options.exact_bone_alignment and self.options.match_bone_directions_per_frame:
+            for pair in self.pairs:
+                if not (pair.one_to_one or pair.bridged):
+                    continue
+                for segment in pair.segments:
+                    bone = segment.target_from
+                    offset = self.target_pose_scale[bone] * target.ref_t[segment.target_to]
+                    target_dir, target_ok = normalize(qrot(wanted_rot[bone], offset))
+                    source_dir, source_ok = normalize(source_pos[:, segment.source_to] - source_pos[:, segment.source_from])
+                    degrees = angle_between(source_dir, target_dir)
+                    apply = target_ok & source_ok & (degrees >= 0.0005)
+                    if segment.limited:
+                        apply &= degrees <= MAX_FRAME_CORRECTION_DEGREES
+                    if not np.any(apply):
+                        continue
+                    corrected = qnormalize(qmul(qbetween(target_dir, source_dir), wanted_rot[bone]))
+                    wanted_rot[bone] = np.where(apply[:, None], corrected, wanted_rot[bone])
+                    largest_correction = max(largest_correction, float(degrees[apply].max()))
+
+        # walk down the target skeleton and turn the wanted world transforms into local ones
+        out_r = np.broadcast_to(self.target_pose_r, (frames, target.num_bones, 4)).copy()
+        out_t = np.broadcast_to(target.ref_t, (frames, target.num_bones, 3)).copy()
+        out_s = np.broadcast_to(target.ref_s, (frames, target.num_bones, 3)).copy()
+        pos = np.empty((frames, target.num_bones, 3))
+        rot = np.empty((frames, target.num_bones, 4))
+        for bone in range(target.num_bones):
+            parent = int(target.parents[bone])
+            if parent < 0:
+                parent_rot = np.broadcast_to(target.world_rot, (frames, 4))
+                parent_pos = np.zeros((frames, 3))
+                parent_scale = np.ones(3)
+            else:
+                parent_rot = rot[:, parent]
+                parent_pos = pos[:, parent]
+                parent_scale = self.target_pose_scale[parent]
+            if bone in wanted_rot:
+                rot[:, bone] = wanted_rot[bone]
+                out_r[:, bone] = qnormalize(qmul(qinv(parent_rot), wanted_rot[bone]))
+            else:
+                rot[:, bone] = qmul(parent_rot, out_r[:, bone])
+            if bone in wanted_pos:
+                pos[:, bone] = wanted_pos[bone]
+                out_t[:, bone] = qrot(qinv(parent_rot), wanted_pos[bone] - parent_pos) / np.where(np.abs(parent_scale) > 1e-12, parent_scale, 1.0)
+            else:
+                pos[:, bone] = parent_pos + qrot(parent_rot, parent_scale * out_t[:, bone])
+
+        # keep neighbouring keys on the same side of the quaternion sphere so interpolation does not flip
+        if frames > 1:
+            dots = np.sum(out_r[1:] * out_r[:-1], axis=-1)
+            signs = np.cumprod(np.where(dots < 0.0, -1.0, 1.0), axis=0)
+            out_r[1:] *= signs[..., None]
+
+        return {
+            "t": out_t,
+            "r": out_r,
+            "s": out_s,
+            "pos": pos,
+            "rot": rot,
+            "source_pos": source_pos,
+            "source_rot": source_rot,
+            "source_scale": source_scale,
+            "largest_correction": np.float64(largest_correction),
+        }
+
+    def retarget_pose_locals(self) -> tuple[np.ndarray, np.ndarray]:
+        """Local rotations of (source, target) standing in their retarget poses."""
+        return self.source_pose_r, self.target_pose_r

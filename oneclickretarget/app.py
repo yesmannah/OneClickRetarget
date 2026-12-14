@@ -1,0 +1,685 @@
+"""The One Click Retarget window."""
+from __future__ import annotations
+
+import os
+import sys
+import time
+import traceback
+from dataclasses import fields
+
+import numpy as np
+from PySide6.QtCore import QSettings, Qt, QTimer
+from PySide6.QtGui import QColor, QFont, QTextCharFormat, QTextCursor
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QMainWindow,
+    QPlainTextEdit,
+    QProgressDialog,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QSpinBox,
+    QSplitter,
+    QVBoxLayout,
+    QWidget,
+)
+
+from . import __version__
+from .characterizer import MANUAL_BONE_LABELS, ManualBones, manual_bones_from_definition
+from .formats import FILE_FILTER, READ_EXTENSIONS, WRITE_FORMATS, default_write_format, load_character
+from .io_fbx import find_blender
+from .session import Session, add_animation_file, rest_height
+from .skeleton import Animation, Character, forward_kinematics
+from .viewport import Viewport, configure_surface_format
+
+NONE_LABEL = "(none)"
+# distance between the two characters, in source heights
+SPACING = 1.25
+
+
+class BonePanel(QGroupBox):
+    """'Pick Bones By Hand' for one character: a switch and one drop-down per main bone."""
+
+    def __init__(self, role: str, on_change) -> None:
+        super().__init__(f"{role} Bones")
+        self.role = role
+        self._on_change = on_change
+        self._loading = False
+        layout = QVBoxLayout(self)
+        self.enabled_box = QCheckBox("Pick Bones By Hand")
+        self.enabled_box.setToolTip(
+            "Use the bones chosen below instead of the detected ones. Turning this on fills in what the detection found, "
+            "so only the wrong ones need changing."
+        )
+        self.enabled_box.toggled.connect(self._toggled)
+        layout.addWidget(self.enabled_box)
+        self.form_widget = QWidget()
+        form = QFormLayout(self.form_widget)
+        form.setContentsMargins(0, 0, 0, 0)
+        self.combos: dict[str, QComboBox] = {}
+        tips = {
+            "pelvis": "The hip bone the spine and both legs hang off.",
+            "chest": "The last spine bone, the one the neck and both arms are attached to. Bones between the pelvis and this bone become the spine.",
+            "head": "The head bone (optional). Bones between the chest and the head become the neck.",
+            "left_upper_arm": "The first bone of the arm (the shoulder joint, not the collar bone).",
+            "right_upper_arm": "The first bone of the arm (the shoulder joint, not the collar bone).",
+            "left_hand": "The wrist bone.",
+            "right_hand": "The wrist bone.",
+            "left_thigh": "The first bone of the leg.",
+            "right_thigh": "The first bone of the leg.",
+            "left_foot": "The ankle bone, or the toe bone if the toes should follow too.",
+            "right_foot": "The ankle bone, or the toe bone if the toes should follow too.",
+        }
+        for key, label in MANUAL_BONE_LABELS.items():
+            combo = QComboBox()
+            combo.setToolTip(tips[key])
+            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(14)
+            combo.activated.connect(self._picked)
+            self.combos[key] = combo
+            form.addRow(label, combo)
+        layout.addWidget(self.form_widget)
+        self.form_widget.setVisible(False)
+
+    def set_bone_names(self, names: list[str]) -> None:
+        """Called when the character changes: the picks are reset."""
+        self._loading = True
+        self.enabled_box.setChecked(False)
+        for combo in self.combos.values():
+            combo.clear()
+            combo.addItem(NONE_LABEL)
+            combo.addItems(names)
+        self.form_widget.setVisible(False)
+        self._loading = False
+
+    def fill(self, bones: ManualBones) -> None:
+        self._loading = True
+        for key, combo in self.combos.items():
+            index = combo.findText(getattr(bones, key)) if getattr(bones, key) else 0
+            combo.setCurrentIndex(max(index, 0))
+        self._loading = False
+
+    def manual_bones(self) -> ManualBones | None:
+        if not self.enabled_box.isChecked():
+            return None
+        bones = ManualBones()
+        for key, combo in self.combos.items():
+            text = combo.currentText()
+            setattr(bones, key, "" if text == NONE_LABEL else text)
+        return bones
+
+    def _toggled(self, checked: bool) -> None:
+        self.form_widget.setVisible(checked)
+        if not self._loading:
+            self._on_change(self, toggled_on=checked)
+
+    def _picked(self, _index: int) -> None:
+        if not self._loading:
+            self._on_change(self, toggled_on=False)
+
+
+class ExportDialog(QDialog):
+    def __init__(self, parent, count: int, folder: str, prefix: str, suffix: str, write_format: str) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"Retarget {count} Animation{'s' if count != 1 else ''}")
+        form = QFormLayout(self)
+        row = QHBoxLayout()
+        self.folder_edit = QLineEdit(folder)
+        self.folder_edit.setMinimumWidth(360)
+        browse = QPushButton("Browse...")
+        browse.clicked.connect(self._browse)
+        row.addWidget(self.folder_edit)
+        row.addWidget(browse)
+        form.addRow("Output Folder", row)
+        self.prefix_edit = QLineEdit(prefix)
+        self.suffix_edit = QLineEdit(suffix)
+        form.addRow("Prefix", self.prefix_edit)
+        form.addRow("Suffix", self.suffix_edit)
+        self.format_combo = QComboBox()
+        for name in WRITE_FORMATS:
+            self.format_combo.addItem({"glb": "glTF binary (.glb)", "bvh": "BVH (.bvh)", "fbx": "FBX (.fbx, written through Blender)"}[name], name)
+        self.format_combo.setCurrentIndex(WRITE_FORMATS.index(write_format))
+        form.addRow("Format", self.format_combo)
+        hint = QLabel("One file per animation, named Prefix + animation name + Suffix. Existing files are replaced.")
+        hint.setWordWrap(True)
+        form.addRow(hint)
+        buttons = QDialogButtonBox()
+        buttons.addButton("Export", QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.addButton(QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+
+    def _browse(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Output Folder", self.folder_edit.text())
+        if folder:
+            self.folder_edit.setText(folder)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle(f"One Click Retarget {__version__}")
+        self.resize(1400, 860)
+        self.setAcceptDrops(True)
+        self.settings = QSettings("OneClickRetarget", "Standalone")
+        self.session = Session()
+        self.current: Animation | None = None
+        self.cache: dict | None = None
+        self.play_time = 0.0
+        self.playing = True
+        self._last_tick = time.perf_counter()
+        self._building = False
+
+        # ---- left panel
+        panel = QWidget()
+        left = QVBoxLayout(panel)
+
+        self.path_edits: list[QLineEdit] = []
+        files = QGroupBox("Characters")
+        files_layout = QFormLayout(files)
+        for slot, role in enumerate(("Source", "Target")):
+            row = QHBoxLayout()
+            edit = QLineEdit()
+            edit.setReadOnly(True)
+            edit.setPlaceholderText("glb / gltf / bvh / fbx, or drop a file on the window")
+            button = QPushButton("Browse...")
+            button.clicked.connect(lambda _checked=False, s=slot: self.browse_character(s))
+            row.addWidget(edit)
+            row.addWidget(button)
+            self.path_edits.append(edit)
+            files_layout.addRow(role, row)
+        swap = QPushButton("Swap Source / Target")
+        swap.clicked.connect(self.swap)
+        files_layout.addRow(swap)
+        left.addWidget(files)
+
+        animations = QGroupBox("Source Animations")
+        animations_layout = QVBoxLayout(animations)
+        self.animation_list = QListWidget()
+        self.animation_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.animation_list.setMinimumHeight(140)
+        self.animation_list.currentRowChanged.connect(self.animation_clicked)
+        self.animation_list.itemSelectionChanged.connect(self.update_export_button)
+        animations_layout.addWidget(self.animation_list)
+        add_button = QPushButton("Add Animation Files...")
+        add_button.setToolTip("Load more animations for the source character from other files with the same bone names (one BVH or FBX per animation, for example).")
+        add_button.clicked.connect(self.add_animations)
+        animations_layout.addWidget(add_button)
+        left.addWidget(animations, 1)
+
+        options = QGroupBox("Options")
+        options_layout = QFormLayout(options)
+        self.option_boxes: dict[str, QCheckBox] = {}
+        option_rows = (
+            ("use_t_pose", "Use T Pose", "Off: the source keeps its reference pose and the target is matched to it. On: both characters are put into a T-pose first."),
+            ("exact_bone_alignment", "Exact Bone Alignment", "For chains with the same number of bones, align every bone to its source bone and copy rotations one to one."),
+            ("match_chain_bone_counts", "Match Chain Bone Counts", "When a chain has a short extra bone at its end on one side only, cut the longer chain so the bone counts match."),
+            ("match_bone_directions_per_frame", "Match Bone Directions Per Frame", "Turn the bones of matching chains, frame by frame, until they point exactly like the source."),
+            ("key_all_bones", "Key All Bones", "Write keys for bones that do not move too."),
+            ("verify", "Verify", "Read the exported files back and measure the error."),
+        )
+        for name, label, tip in option_rows:
+            box = QCheckBox(label)
+            box.setToolTip(tip)
+            box.setChecked(getattr(self.session.options, name))
+            box.toggled.connect(self.options_changed)
+            self.option_boxes[name] = box
+            options_layout.addRow(box)
+        self.samples_spin = QSpinBox()
+        self.samples_spin.setRange(1, 200)
+        self.samples_spin.setValue(self.session.options.samples_per_animation)
+        options_layout.addRow("Samples Per Animation", self.samples_spin)
+        self.tolerance_spin = QDoubleSpinBox()
+        self.tolerance_spin.setRange(0.0, 90.0)
+        self.tolerance_spin.setDecimals(2)
+        self.tolerance_spin.setSingleStep(0.1)
+        self.tolerance_spin.setValue(self.session.options.tolerance_degrees)
+        options_layout.addRow("Tolerance Degrees", self.tolerance_spin)
+        left.addWidget(options)
+
+        self.bone_panels = [BonePanel("Source", self.bones_changed), BonePanel("Target", self.bones_changed)]
+        for bone_panel in self.bone_panels:
+            left.addWidget(bone_panel)
+
+        self.export_button = QPushButton("Retarget 0 Animations...")
+        self.export_button.setMinimumHeight(36)
+        self.export_button.clicked.connect(self.export)
+        left.addWidget(self.export_button)
+
+        scroll = QScrollArea()
+        scroll.setWidget(panel)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setMinimumWidth(400)
+
+        # ---- right side: preview, transport, log
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        self.status = QLabel("Pick a source character and a target character.")
+        self.status.setWordWrap(True)
+        self.status.setContentsMargins(6, 4, 6, 0)
+        right_layout.addWidget(self.status)
+        self.viewport = Viewport()
+        right_layout.addWidget(self.viewport, 1)
+
+        transport = QHBoxLayout()
+        transport.setContentsMargins(6, 0, 6, 0)
+        self.play_button = QPushButton("Pause")
+        self.play_button.setFixedWidth(70)
+        self.play_button.clicked.connect(self.toggle_play)
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setRange(0, 0)
+        self.slider.sliderMoved.connect(self.scrub)
+        self.slider.sliderPressed.connect(lambda: self.scrub(self.slider.value()))
+        self.frame_label = QLabel("0 / 0")
+        self.frame_label.setMinimumWidth(80)
+        self.stay_box = QCheckBox("Stay in Place")
+        self.stay_box.setToolTip("Keep animations that walk away in view by holding the character in its spot. Does not affect the saved animations.")
+        self.stay_box.setChecked(True)
+        self.stay_box.toggled.connect(self.view_changed)
+        self.bones_box = QCheckBox("Bones")
+        self.bones_box.setToolTip("Draw the skeletons as lines (source orange, target blue).")
+        self.bones_box.setChecked(True)
+        self.bones_box.toggled.connect(self.view_changed)
+        self.mesh_box = QCheckBox("Mesh")
+        self.mesh_box.setChecked(True)
+        self.mesh_box.toggled.connect(self.view_changed)
+        for widget in (self.play_button, self.slider, self.frame_label, self.stay_box, self.bones_box, self.mesh_box):
+            transport.addWidget(widget, 1 if widget is self.slider else 0)
+        right_layout.addLayout(transport)
+
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        font = QFont("Consolas")
+        font.setStyleHint(QFont.StyleHint.Monospace)
+        self.log.setFont(font)
+        self.log.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+
+        vertical = QSplitter(Qt.Orientation.Vertical)
+        vertical.addWidget(right)
+        vertical.addWidget(self.log)
+        vertical.setStretchFactor(0, 4)
+        vertical.setStretchFactor(1, 1)
+        vertical.setSizes([640, 200])
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.addWidget(scroll)
+        splitter.addWidget(vertical)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([420, 980])
+        self.setCentralWidget(splitter)
+
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.tick)
+        self.timer.start(16)
+
+        self.write_log("Left drag: orbit.  Right drag: pan.  Wheel: zoom.  Double click: reset the view.")
+        if not find_blender():
+            self.write_log("Blender was not found: FBX files cannot be read or written (glTF, GLB and BVH work).")
+
+    # ------------------------------------------------------------------ log
+
+    def write_log(self, text: str) -> None:
+        cursor = self.log.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        for line in text.splitlines() or [""]:
+            style = QTextCharFormat()
+            stripped = line.strip()
+            if stripped.startswith("ERROR") or stripped.startswith("FAIL") or "NOT within tolerance" in line or "FAILED" in line:
+                style.setForeground(QColor("#ff6b6b"))
+            elif stripped.startswith("WARNING"):
+                style.setForeground(QColor("#f0a030"))
+            elif stripped.startswith("VERDICT"):
+                style.setForeground(QColor("#5ec26a"))
+            cursor.insertText(line + "\n", style)
+        self.log.setTextCursor(cursor)
+        self.log.ensureCursorVisible()
+
+    # ------------------------------------------------------------ characters
+
+    def browse_character(self, slot: int) -> None:
+        start = self.settings.value("last_folder", "")
+        path, _ = QFileDialog.getOpenFileName(self, "Source Character" if slot == 0 else "Target Character", start, FILE_FILTER)
+        if path:
+            self.load(slot, path)
+
+    def load(self, slot: int, path: str) -> None:
+        role = "Source" if slot == 0 else "Target"
+        self.settings.setValue("last_folder", os.path.dirname(path))
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            if path.lower().endswith(".fbx"):
+                self.status.setText(f"Converting '{os.path.basename(path)}' with Blender...")
+                QApplication.processEvents()
+            character = load_character(path)
+        except Exception as error:
+            self.write_log(f"ERROR: {role} '{os.path.basename(path)}' could not be loaded: {error}")
+            self.status.setText(f"'{os.path.basename(path)}' could not be loaded. See the log.")
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.set_character(slot, character)
+        self.rebuild()
+
+    def set_character(self, slot: int, character: Character | None) -> None:
+        if slot == 0:
+            self.session.source = character
+            self.session.source_manual = None
+        else:
+            self.session.target = character
+            self.session.target_manual = None
+        self.path_edits[slot].setText(character.path if character else "")
+        self.bone_panels[slot].set_bone_names(character.skeleton.names if character else [])
+        self.viewport.set_character(slot, character)
+        if slot == 0:
+            self.refresh_animation_list()
+
+    def swap(self) -> None:
+        source, target = self.session.source, self.session.target
+        self.set_character(0, target)
+        self.set_character(1, source)
+        self.rebuild()
+
+    def refresh_animation_list(self, keep: str | None = None) -> None:
+        self.animation_list.blockSignals(True)
+        self.animation_list.clear()
+        source = self.session.source
+        if source:
+            for animation in source.animations:
+                self.animation_list.addItem(f"{animation.name}    ({animation.num_frames} frames, {animation.fps:g} fps)")
+        self.animation_list.blockSignals(False)
+        self.current = None
+        self.cache = None
+        if source and source.animations:
+            row = next((i for i, animation in enumerate(source.animations) if animation.name == keep), 0)
+            self.animation_list.setCurrentRow(row)
+        self.update_export_button()
+
+    def add_animations(self) -> None:
+        if not self.session.source:
+            self.write_log("Pick a source character first.")
+            return
+        paths, _ = QFileDialog.getOpenFileNames(self, "Add Animation Files", self.settings.value("last_folder", ""), FILE_FILTER)
+        if not paths:
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            for path in paths:
+                try:
+                    for note in add_animation_file(self.session.source, path):
+                        self.write_log(note)
+                except Exception as error:
+                    self.write_log(f"ERROR: '{os.path.basename(path)}' could not be loaded: {error}")
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.refresh_animation_list(self.current.name if self.current else None)
+
+    def dragEnterEvent(self, event) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event) -> None:
+        paths = [url.toLocalFile() for url in event.mimeData().urls() if url.toLocalFile().lower().endswith(READ_EXTENSIONS)]
+        for path in paths[:2]:
+            # fill the source first, then the target; with both set, a dropped file replaces the target
+            slot = 0 if self.session.source is None else 1
+            self.load(slot, path)
+
+    # ---------------------------------------------------------------- build
+
+    def options_changed(self) -> None:
+        for name, box in self.option_boxes.items():
+            setattr(self.session.options, name, box.isChecked())
+        self.rebuild()
+
+    def bones_changed(self, panel: BonePanel, toggled_on: bool) -> None:
+        slot = self.bone_panels.index(panel)
+        if toggled_on:
+            # fill in whatever the detection found, so only the wrong ones need changing
+            info = self.session.source_info if slot == 0 else self.session.target_info
+            panel.fill(manual_bones_from_definition(info.definition))
+        manual = panel.manual_bones()
+        if slot == 0:
+            self.session.source_manual = manual
+        else:
+            self.session.target_manual = manual
+        self.rebuild()
+
+    def rebuild(self) -> None:
+        """Runs detection and builds the retargeter again, then refreshes the preview."""
+        if self._building:
+            return
+        self._building = True
+        try:
+            session = self.session
+            self.cache = None
+            if session.source is None or session.target is None:
+                session.retargeter = None
+                self.status.setText("Pick a source character and a target character.")
+            else:
+                self.write_log("-" * 60)
+                ok = session.build()
+                self.write_log("\n".join(session.messages))
+                if ok:
+                    self.status.setText(
+                        f"Ready: {session.retargeter.num_mapped_chains} chains mapped"
+                        + (f", {len(session.retargeter.unmapped_target_chains)} target chains unmapped." if session.retargeter.unmapped_target_chains else ".")
+                    )
+                else:
+                    self.status.setText("The retarget could not be set up. See the log below; picking the bones by hand usually fixes it.")
+            self.update_layout()
+            self.prepare_animation()
+            self.update_export_button()
+        except Exception:
+            self.write_log("ERROR: " + traceback.format_exc())
+        finally:
+            self._building = False
+
+    def update_layout(self) -> None:
+        """Places the two characters side by side: source on the left, target on the right."""
+        session = self.session
+        heights = [rest_height(character) if character else 0.0 for character in (session.source, session.target)]
+        base = heights[0] or heights[1] or 1.0
+        for slot, character in enumerate((session.source, session.target)):
+            if character is None:
+                continue
+            height = heights[slot] or 1.0
+            ratio = height / base
+            # Same scale for both, so a taller character looks taller. Unless the sizes are so far apart that the
+            # files are clearly in different units (metres and centimetres): then each is shown at the same height.
+            scale = 1.0 / base if 1.0 / 3.0 < ratio < 3.0 else 1.0 / height
+            info = session.source_info if slot == 0 else session.target_info
+            skeleton = character.skeleton
+            pelvis = skeleton.index(info.definition.pelvis) if info.definition else -1
+            positions, _, _ = forward_kinematics(skeleton, skeleton.ref_r)
+            centre_x = positions[pelvis, 0] if pelvis >= 0 else float(positions[:, 0].mean())
+            both = session.source is not None and session.target is not None
+            offset = (-0.5 if slot == 0 else 0.5) * SPACING if both else 0.0
+            self.viewport.set_layout(slot, scale, offset - centre_x * scale, pelvis, positions[pelvis] if pelvis >= 0 else np.zeros(3))
+        self.viewport.show_mesh = self.mesh_box.isChecked()
+        self.viewport.show_bones = self.bones_box.isChecked()
+        self.viewport.stay_in_place = self.stay_box.isChecked()
+
+    # ------------------------------------------------------------- playback
+
+    def animation_clicked(self, row: int) -> None:
+        source = self.session.source
+        self.current = source.animations[row] if source and 0 <= row < len(source.animations) else None
+        self.play_time = 0.0
+        self.prepare_animation()
+
+    def prepare_animation(self) -> None:
+        """Computes every frame of the current animation for both characters, so playback only has to show them."""
+        session = self.session
+        self.cache = None
+        source, target = session.source, session.target
+        animation = self.current
+        cache: dict = {}
+        if source is not None:
+            if animation is not None:
+                t, r, s = animation.t, animation.r, animation.s
+            else:
+                pose_r = session.retargeter.source_pose_r if session.retargeter else source.skeleton.ref_r
+                t, r, s = source.skeleton.ref_t[None], pose_r[None], source.skeleton.ref_s[None]
+            if session.retargeter is not None:
+                result = session.retargeter.retarget(t, r, s)
+                cache["source"] = (result["source_pos"], result["source_rot"], result["source_scale"])
+                frames = result["pos"].shape[0]
+                cache["target"] = (result["pos"], result["rot"], np.broadcast_to(session.retargeter.target_pose_scale, (frames,) + session.retargeter.target_pose_scale.shape))
+            else:
+                cache["source"] = forward_kinematics(source.skeleton, r, t, s)
+        if target is not None and "target" not in cache:
+            pos, rot, scale = forward_kinematics(target.skeleton, target.skeleton.ref_r)
+            cache["target"] = (pos[None], rot[None], scale[None])
+        self.cache = cache
+        frames = animation.num_frames if animation is not None else 1
+        self.slider.setRange(0, max(frames - 1, 0))
+        self.show_frame(self.current_frame())
+
+    def current_frame(self) -> int:
+        if self.current is None or self.current.num_frames < 2:
+            return 0
+        return int(round(self.play_time * self.current.fps)) % self.current.num_frames
+
+    def show_frame(self, frame: int) -> None:
+        if not self.cache:
+            return
+        for slot, key in enumerate(("source", "target")):
+            if key in self.cache:
+                pos, rot, scale = self.cache[key]
+                index = min(frame, pos.shape[0] - 1)
+                self.viewport.set_pose(slot, pos[index], rot[index], scale[index])
+        total = self.current.num_frames if self.current else 1
+        if not self.slider.isSliderDown():
+            self.slider.blockSignals(True)
+            self.slider.setValue(frame)
+            self.slider.blockSignals(False)
+        self.frame_label.setText(f"{frame + 1} / {total}")
+
+    def tick(self) -> None:
+        now = time.perf_counter()
+        elapsed = now - self._last_tick
+        self._last_tick = now
+        if not self.playing or self.current is None or self.current.num_frames < 2 or self.slider.isSliderDown():
+            return
+        length = self.current.num_frames / self.current.fps
+        self.play_time = (self.play_time + elapsed) % length
+        self.show_frame(self.current_frame())
+
+    def toggle_play(self) -> None:
+        self.playing = not self.playing
+        self.play_button.setText("Pause" if self.playing else "Play")
+
+    def scrub(self, frame: int) -> None:
+        if self.current is not None:
+            self.play_time = frame / self.current.fps
+            self.show_frame(frame)
+
+    def view_changed(self) -> None:
+        self.viewport.stay_in_place = self.stay_box.isChecked()
+        self.viewport.show_bones = self.bones_box.isChecked()
+        self.viewport.show_mesh = self.mesh_box.isChecked()
+        self.viewport.update()
+
+    # --------------------------------------------------------------- export
+
+    def selected_animations(self) -> list[Animation]:
+        source = self.session.source
+        if not source:
+            return []
+        rows = sorted({index.row() for index in self.animation_list.selectedIndexes()})
+        return [source.animations[row] for row in rows if row < len(source.animations)]
+
+    def update_export_button(self) -> None:
+        count = len(self.selected_animations())
+        self.export_button.setText(f"Retarget {count} Animation{'s' if count != 1 else ''}...")
+        self.export_button.setEnabled(count > 0 and self.session.retargeter is not None)
+
+    def export(self) -> None:
+        animations = self.selected_animations()
+        session = self.session
+        if not animations or session.retargeter is None:
+            return
+        options = session.options
+        folder = self.settings.value("output_folder", "") or os.path.join(os.path.dirname(session.target.path), "Retargeted")
+        write_format = default_write_format(session.target)
+        if write_format == "fbx" and not find_blender():
+            write_format = "glb"
+        dialog = ExportDialog(self, len(animations), folder, options.prefix, options.suffix, write_format)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        folder = dialog.folder_edit.text().strip()
+        if not folder:
+            return
+        options.prefix = dialog.prefix_edit.text()
+        options.suffix = dialog.suffix_edit.text()
+        options.samples_per_animation = self.samples_spin.value()
+        options.tolerance_degrees = self.tolerance_spin.value()
+        write_format = dialog.format_combo.currentData()
+        self.settings.setValue("output_folder", folder)
+
+        progress = QProgressDialog("Retargeting...", "", 0, len(animations), self)
+        progress.setCancelButton(None)
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(0)
+
+        def step(done: int, total: int, name: str) -> None:
+            progress.setLabelText(f"Retargeting '{name}'..." if name else "Verifying...")
+            progress.setValue(min(done, total))
+            QApplication.processEvents()
+
+        was_playing = self.playing
+        self.playing = False
+        try:
+            report = session.export(animations, folder, write_format, step)
+            self.write_log("=" * 60)
+            self.write_log(report.to_string(options.tolerance_degrees))
+            if report.success:
+                self.status.setText(
+                    f"Exported {len(report.exported_files)} animations to '{folder}'."
+                    + (f" Largest error {report.max_error_degrees:.3f} deg." if report.chain_errors else "")
+                )
+            else:
+                self.status.setText("The export failed. See the log below.")
+        except Exception:
+            self.write_log("ERROR: " + traceback.format_exc())
+        finally:
+            progress.close()
+            self.playing = was_playing
+
+
+def run(paths: list[str] | None = None, screenshot: str | None = None) -> int:
+    configure_surface_format()
+    app = QApplication.instance() or QApplication(sys.argv[:1])
+    app.setStyle("Fusion")
+    window = MainWindow()
+    window.show()
+    for slot, path in enumerate((paths or [])[:2]):
+        window.load(slot, path)
+    if screenshot:
+        # used for testing: show a pose from the middle of the first animation, save the window as an image and quit
+        def grab() -> None:
+            window.playing = False
+            if window.current is not None:
+                window.scrub(window.current.num_frames // 3)
+            app.processEvents()
+            window.grab().save(screenshot)
+            app.quit()
+
+        QTimer.singleShot(900, grab)
+    return app.exec()

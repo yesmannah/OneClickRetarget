@@ -1,0 +1,208 @@
+"""Measures how closely a retargeted animation follows its source, chain by chain. Same metric as the Unreal plugin.
+
+- Chains with the same number of bones: the direction of every bone is compared with its source bone.
+- Chains with different bone counts, or a single bone ("ends"): the first and the last bone have to turn exactly
+  as far as their source bones do over the animation. Bones in between have no partner to compare with.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from .mathutil import angle_between, normalize, qangle, qinv, qmul, qslerp
+from .retarget import Retargeter
+from .skeleton import Animation, Skeleton, forward_kinematics
+
+
+@dataclass
+class ChainError:
+    target_chain: str
+    source_chain: str
+    mean_degrees: float = 0.0
+    max_degrees: float = 0.0
+    num_samples: int = 0
+    exact_comparison: bool = False
+    ends_only: bool = False
+
+
+@dataclass
+class Report:
+    success: bool = False
+    within_tolerance: bool = False
+    messages: list[str] = field(default_factory=list)
+    unmapped_target_chains: list[str] = field(default_factory=list)
+    num_mapped_chains: int = 0
+    exported_files: list[str] = field(default_factory=list)
+    chain_errors: list[ChainError] = field(default_factory=list)
+    num_verified_animations: int = 0
+    num_unmeasured_chains: int = 0
+    mean_error_degrees: float = 0.0
+    max_error_degrees: float = 0.0
+    verified_on: str = ""
+
+    def to_string(self, tolerance_degrees: float) -> str:
+        lines = ["RESULT: retarget finished." if self.success else "RESULT: retarget FAILED."]
+        lines += self.messages
+        lines.append(f"Chains mapped: {self.num_mapped_chains}, unmapped on target: {len(self.unmapped_target_chains)}.")
+        if self.unmapped_target_chains:
+            lines.append("  Unmapped (these bones will NOT follow the source): " + ", ".join(self.unmapped_target_chains))
+        lines.append(f"Animations exported: {len(self.exported_files)}.")
+
+        if self.chain_errors:
+            num_exact = sum(1 for error in self.chain_errors if error.exact_comparison)
+            num_ends = len(self.chain_errors) - num_exact
+            lines.append(f"Verified {self.num_verified_animations} animations{' (' + self.verified_on + ')' if self.verified_on else ''}.")
+            lines.append(
+                f"Error on the {len(self.chain_errors)} measured chains ({num_exact} bone by bone, {num_ends} at their ends): "
+                f"mean {self.mean_error_degrees:.3f} deg, max {self.max_error_degrees:.3f} deg (tolerance {tolerance_degrees:.2f} deg)."
+            )
+            if self.within_tolerance:
+                lines.append("VERDICT: every measured chain follows the source within the tolerance.")
+            elif self.max_error_degrees <= tolerance_degrees:
+                lines.append("VERDICT: measured chains are within the tolerance, but some target chains are unmapped (see above).")
+            else:
+                lines.append("VERDICT: NOT within tolerance. See the chains below.")
+            for error in self.chain_errors:
+                lines.append(
+                    f"  {'FAIL' if error.max_degrees > tolerance_degrees else ' ok '} {error.target_chain:<24} <- {error.source_chain:<24} "
+                    f"mean {error.mean_degrees:7.3f}  max {error.max_degrees:7.3f}{'  (ends)' if error.ends_only else ''}"
+                )
+            if num_ends > 0:
+                lines.append(
+                    "  '(ends)' chains have a different number of bones on source and target, or a single bone. Their first and last "
+                    "bone are checked to turn exactly as far as on the source. Bones in between have no partner to compare with."
+                )
+            if self.num_unmeasured_chains > 0:
+                lines.append(f"  {self.num_unmeasured_chains} mapped chains could not be measured.")
+        elif self.success:
+            lines.append("Accuracy was not measured.")
+        return "\n".join(lines)
+
+
+@dataclass
+class _Probe:
+    name: str
+    # (source from, source to, target from, target to) as bone names
+    segments: list[tuple[str, str, str, str]] = field(default_factory=list)
+    # (source bone, target bone) that have to turn equally far over the animation
+    turns: list[tuple[str, str]] = field(default_factory=list)
+    sum_degrees: float = 0.0
+    max_degrees: float = 0.0
+    num_samples: int = 0
+
+
+def build_probes(retargeter: Retargeter) -> list[_Probe]:
+    source, target = retargeter.source, retargeter.target
+    probes = []
+    for pair in retargeter.pairs:
+        probe = _Probe(pair.name)
+        if pair.bridged or (pair.one_to_one and pair.segments and retargeter.options.exact_bone_alignment):
+            for segment in pair.segments:
+                probe.segments.append(
+                    (source.names[segment.source_from], source.names[segment.source_to], target.names[segment.target_from], target.names[segment.target_to])
+                )
+        if not probe.segments:
+            probe.turns.append((source.names[pair.source_bones[0]], target.names[pair.target_bones[0]]))
+            # a target chain of one bone can only follow one source bone: it is given the first one
+            if len(pair.target_bones) > 1:
+                probe.turns.append((source.names[pair.source_bones[-1]], target.names[pair.target_bones[-1]]))
+        probes.append(probe)
+    return probes
+
+
+def sample_animation(animation: Animation, times: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Local transforms at arbitrary times (seconds), interpolated between frames."""
+    position = np.clip(np.asarray(times) * animation.fps, 0.0, max(animation.num_frames - 1, 0))
+    low = np.floor(position).astype(np.int64)
+    high = np.minimum(low + 1, animation.num_frames - 1)
+    alpha = (position - low)[:, None, None]
+    t = animation.t[low] * (1.0 - alpha) + animation.t[high] * alpha
+    s = animation.s[low] * (1.0 - alpha) + animation.s[high] * alpha
+    r = qslerp(animation.r[low], animation.r[high], np.broadcast_to(alpha[..., 0], animation.r[low].shape[:-1]))
+    return t, r, s
+
+
+def verify_animations(
+    retargeter: Retargeter,
+    pairs: list[tuple[Animation, Skeleton, Animation]],
+    report: Report,
+    samples_per_animation: int = 12,
+    tolerance_degrees: float = 1.0,
+) -> None:
+    """pairs holds (source animation, skeleton the result was read with, result animation).
+
+    The result skeleton is usually the target read back from the exported file, so bones are looked up by name.
+    """
+    source = retargeter.source
+    probes = build_probes(retargeter)
+    num_samples = max(1, samples_per_animation)
+
+    for source_animation, result_skeleton, result_animation in pairs:
+        length = min(source_animation.duration, result_animation.duration)
+        times = np.linspace(0.0, length, num_samples) if num_samples > 1 else np.zeros(1)
+        st, sr, ss = sample_animation(source_animation, times)
+        tt, tr, ts = sample_animation(result_animation, times)
+        source_pos, source_rot, _ = forward_kinematics(source, sr, st, ss)
+        target_pos, target_rot, _ = forward_kinematics(result_skeleton, tr, tt, ts)
+
+        sampled = False
+        for probe in probes:
+            for source_from, source_to, target_from, target_to in probe.segments:
+                indices = (source.index(source_from), source.index(source_to), result_skeleton.index(target_from), result_skeleton.index(target_to))
+                if min(indices) < 0:
+                    continue
+                source_dir, source_ok = normalize(source_pos[:, indices[1]] - source_pos[:, indices[0]])
+                target_dir, target_ok = normalize(target_pos[:, indices[3]] - target_pos[:, indices[2]])
+                valid = source_ok & target_ok
+                if not np.any(valid):
+                    continue
+                degrees = angle_between(source_dir, target_dir)[valid]
+                probe.sum_degrees += float(degrees.sum())
+                probe.max_degrees = max(probe.max_degrees, float(degrees.max()))
+                probe.num_samples += int(degrees.size)
+                sampled = True
+            for source_bone, target_bone in probe.turns:
+                source_index = source.index(source_bone)
+                target_index = result_skeleton.index(target_bone)
+                if source_index < 0 or target_index < 0:
+                    continue
+                sampled = True
+                if len(times) < 2:
+                    continue
+                # how far each bone has turned since the first sample; this does not depend on the retarget pose
+                source_turn = qmul(source_rot[1:, source_index], qinv(source_rot[0, source_index]))
+                target_turn = qmul(target_rot[1:, target_index], qinv(target_rot[0, target_index]))
+                degrees = qangle(source_turn, target_turn)
+                probe.sum_degrees += float(degrees.sum())
+                probe.max_degrees = max(probe.max_degrees, float(degrees.max()))
+                probe.num_samples += int(degrees.size)
+        if sampled:
+            report.num_verified_animations += 1
+        else:
+            report.messages.append(f"WARNING: '{result_animation.name}' could not be sampled for verification.")
+
+    total = 0.0
+    total_samples = 0
+    for probe in probes:
+        if probe.num_samples == 0:
+            report.num_unmeasured_chains += 1
+            continue
+        report.chain_errors.append(
+            ChainError(
+                target_chain=probe.name,
+                source_chain=probe.name,
+                mean_degrees=probe.sum_degrees / probe.num_samples,
+                max_degrees=probe.max_degrees,
+                num_samples=probe.num_samples,
+                exact_comparison=bool(probe.segments),
+                ends_only=not probe.segments,
+            )
+        )
+        total += probe.sum_degrees
+        total_samples += probe.num_samples
+        report.max_error_degrees = max(report.max_error_degrees, probe.max_degrees)
+    report.chain_errors.sort(key=lambda error: -error.max_degrees)
+    if total_samples > 0:
+        report.mean_error_degrees = total / total_samples
+        report.within_tolerance = report.max_error_degrees <= tolerance_degrees and not report.unmapped_target_chains

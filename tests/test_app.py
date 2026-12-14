@@ -1,0 +1,88 @@
+"""The window, driven without a screen."""
+import os
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+QtWidgets = pytest.importorskip("PySide6.QtWidgets")
+
+from conftest import sample  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def window(tmp_path_factory):
+    from oneclickretarget.app import MainWindow
+    from oneclickretarget.viewport import configure_surface_format
+
+    configure_surface_format()
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    window = MainWindow()
+    # keep the test away from the user's saved settings
+    from PySide6.QtCore import QSettings
+
+    window.settings = QSettings(str(tmp_path_factory.mktemp("settings") / "settings.ini"), QSettings.Format.IniFormat)
+    window.load(0, sample("alpha.glb"))
+    window.load(1, sample("beta.glb"))
+    yield window
+    window.close()
+    app.processEvents()
+
+
+def test_loads_and_lists_only_source_animations(window):
+    assert window.session.retargeter is not None
+    assert window.animation_list.count() == 4
+    assert window.current.name == "Walk"
+    assert window.cache["target"][0].shape[0] == 41  # the target follows every frame
+    assert window.export_button.text() == "Retarget 1 Animation..."
+
+
+def test_pick_bones_by_hand(window):
+    panel = window.bone_panels[1]
+    panel.enabled_box.setChecked(True)
+    # prefilled with what the detection found
+    assert panel.combos["pelvis"].currentText() == "Hips"
+    assert panel.combos["chest"].currentText() == "Spine2"
+    assert panel.combos["left_foot"].currentText() == "LeftToeBase"
+    assert window.session.target_info.how == "bones picked by hand"
+    assert window.session.retargeter is not None
+
+    # an impossible pick: the log names the bone and nothing is retargeted
+    combo = panel.combos["left_hand"]
+    combo.setCurrentIndex(combo.findText("RightHand"))
+    combo.activated.emit(combo.currentIndex())
+    assert window.session.retargeter is None
+    assert "Left Hand 'RightHand' has to be a bone below Left Upper Arm 'LeftArm'" in window.log.toPlainText()
+    assert not window.export_button.isEnabled()
+
+    # a different but valid pick rebuilds the preview: the leg now stops at the ankle
+    combo.setCurrentIndex(combo.findText("LeftHand"))
+    combo.activated.emit(combo.currentIndex())
+    foot = panel.combos["left_foot"]
+    foot.setCurrentIndex(foot.findText("LeftFoot"))
+    foot.activated.emit(foot.currentIndex())
+    leg = next(pair for pair in window.session.retargeter.pairs if pair.name == "LeftLeg")
+    assert [window.session.target.skeleton.names[bone] for bone in leg.target_bones][-1] == "LeftFoot"
+    panel.enabled_box.setChecked(False)
+    assert window.session.target_manual is None and window.session.target_info.how.startswith("body parts were found")
+
+
+def test_swap(window):
+    window.swap()
+    assert window.session.source.name == "beta" and window.session.target.name == "alpha"
+    assert window.animation_list.count() == 0  # beta has no animations
+    window.swap()
+    assert window.animation_list.count() == 4
+
+
+def test_export_from_the_window(window, tmp_path, monkeypatch):
+    from oneclickretarget import app as app_module
+
+    monkeypatch.setattr(app_module.ExportDialog, "exec", lambda self: QtWidgets.QDialog.DialogCode.Accepted)
+    window.settings.setValue("output_folder", str(tmp_path))
+    window.animation_list.selectAll()
+    assert window.export_button.text() == "Retarget 4 Animations..."
+    window.export()
+    assert sorted(os.listdir(tmp_path)) == ["Squat_RTG.glb", "Stretch_RTG.glb", "Walk_RTG.glb", "Wave_RTG.glb"]
+    log = window.log.toPlainText()
+    assert "VERDICT: every measured chain follows the source within the tolerance." in log
+    assert "Exported 4 animations" in window.status.text()
