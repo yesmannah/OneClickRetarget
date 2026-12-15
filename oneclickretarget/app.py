@@ -395,7 +395,6 @@ class MainWindow(QMainWindow):
         self._scan_id = 0
         self._scan: dict | None = None
         self._scan_results: queue.Queue = queue.Queue()
-        self._status_before_scan = ""
         self.stay_box.toggled.connect(self.view_changed)
         preview.add_row("Stay in Place", self.stay_box, "Keep animations that walk away in view by holding the character in its spot. Does not affect the saved animations.")
         details_layout.addWidget(preview)
@@ -650,6 +649,8 @@ class MainWindow(QMainWindow):
         it finds into the list. Loading another source abandons a scan that is still running.
         """
         self._scan_id += 1
+        self._scan = None
+        self.update_animations_heading()
         source = self.session.source
         if source is None or not source.path or not self.folder_box.isChecked():
             return
@@ -673,15 +674,14 @@ class MainWindow(QMainWindow):
                 self._scan_results.put((scan_id, source, found, [] if found else notes))
 
         threading.Thread(target=work, daemon=True).start()
-        self._status_before_scan = self.status.text()
-        self.status.setText(f"Looking for more animations of '{source.name}' in its folder: 0 of {len(paths)} files...")
+        self.update_animations_heading()
 
     def stop_folder_scan(self) -> None:
         """Abandons a running scan. Animations that are already in the list stay."""
         self._scan_id += 1
         if self._scan is not None:
             self._scan = None
-            self.status.setText(self._status_before_scan)
+            self.update_animations_heading()
 
     def collect_scanned_animations(self) -> None:
         """Called from tick(): takes over what the folder scan has read so far."""
@@ -704,7 +704,7 @@ class MainWindow(QMainWindow):
                 scan["added"] += 1
                 changed = True
             if scan["done"] < scan["total"]:
-                self.status.setText(f"Looking for more animations of '{source.name}' in its folder: {scan['done']} of {scan['total']} files...")
+                self.update_animations_heading()
             else:
                 self.write_log(
                     f"Folder '{scan['folder']}': {scan['added']} more animations with the same bones were added to the list"
@@ -715,7 +715,7 @@ class MainWindow(QMainWindow):
                 if len(scan["skipped"]) > 20:
                     self.write_log(f"   ... and {len(scan['skipped']) - 20} more.")
                 self._scan = None
-                self.status.setText(self._status_before_scan)
+                self.update_animations_heading()
         if changed:
             self.filter_animations()
 
@@ -775,7 +775,9 @@ class MainWindow(QMainWindow):
     def update_animations_heading(self) -> None:
         source = self.session.source
         name = source.name if source else "the source"
-        self.animations_heading.setText(f"Animations of {name}   (click one to play it, select the ones to retarget)")
+        scan = self._scan
+        reading = f"   Reading the folder: {scan['done']} of {scan['total']} files..." if scan else ""
+        self.animations_heading.setText(f"Animations of {name}   (click one to play it, select the ones to retarget){reading}")
 
     def filter_animations(self) -> None:
         """The search box: animations whose name does not contain the text are hidden (and not retargeted)."""
