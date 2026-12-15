@@ -10,7 +10,7 @@ Every option of the plugin that makes sense outside Unreal is here under the sam
 
 ## Running it
 
-**Packaged program (Windows):** download `OneClickRetarget-<version>-win64.zip` from the [Releases](../../releases) page, unpack it anywhere and start `OneClickRetarget.exe` in the `OneClickRetarget` folder. Nothing has to be installed, FBX support included. Windows may ask for confirmation on the first start, because the program is not code-signed. (The zip is produced by the build step below; it is not stored in the repository.)
+**Packaged program (Windows):** download `OneClickRetarget-<version>-win64.zip` from the [Releases](../../releases) page, unpack it into a folder of its own (Windows: right click, *Extract All*) and start `OneClickRetarget.exe`, which is at the top of that folder. Keep the folders `_internal` and `fbx_converter` next to it. Nothing has to be installed, FBX support included. Windows may ask for confirmation on the first start, because the program is not code-signed. (The zip is produced by the build step below; it is not stored in the repository.)
 
 **From source (Windows, macOS, Linux):** Python 3.10 or newer.
 

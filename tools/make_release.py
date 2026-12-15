@@ -4,8 +4,9 @@
     python tools/bundle_converter.py
     python tools/make_release.py
 
-Writes dist/OneClickRetarget-<version>-win64.zip: the folder dist/OneClickRetarget (with the FBX converter, if it was
-bundled) plus README.md and LICENSE.txt. Unpack it anywhere and start OneClickRetarget.exe; nothing is installed.
+Writes dist/OneClickRetarget-<version>-win64.zip: the contents of dist/OneClickRetarget (with the FBX converter, if it
+was bundled) plus README.md and LICENSE.txt, with OneClickRetarget.exe at the top of the zip, so that it is the first
+thing in the folder Windows unpacks the zip into. Nothing is installed.
 """
 from __future__ import annotations
 
@@ -30,12 +31,12 @@ def main() -> int:
     count = 0
     with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
         for extra, name in (("README.md", "README.md"), ("LICENSE", "LICENSE.txt")):
-            archive.write(os.path.join(ROOT, extra), f"OneClickRetarget/{name}")
+            archive.write(os.path.join(ROOT, extra), name)
         for current, folders, names in os.walk(folder):
             folders[:] = sorted(name for name in folders if name != "__pycache__")
             for name in sorted(names):
                 path = os.path.join(current, name)
-                archive.write(path, "OneClickRetarget/" + os.path.relpath(path, folder).replace(os.sep, "/"))
+                archive.write(path, os.path.relpath(path, folder).replace(os.sep, "/"))
                 count += 1
     print(f"{destination}\n{count} files, {os.path.getsize(destination) / 1e6:.0f} MB")
     return 0
