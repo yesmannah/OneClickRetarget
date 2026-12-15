@@ -152,11 +152,23 @@ def _cache_dir() -> str:
     return path
 
 
-def fbx_to_glb(path: str) -> str:
-    """Converts an FBX file to GLB (cached by file path, size and modification time). Returns the GLB path."""
+def _cached_glb(path: str) -> str:
     stat = os.stat(path)
     key = hashlib.sha1(f"{os.path.abspath(path)}|{stat.st_size}|{stat.st_mtime_ns}".encode("utf-8")).hexdigest()[:20]
-    destination = os.path.join(_cache_dir(), key + ".glb")
+    return os.path.join(_cache_dir(), key + ".glb")
+
+
+def fbx_is_cached(path: str) -> bool:
+    """True when this FBX file was converted before, so loading it does not need Blender."""
+    try:
+        return os.path.isfile(_cached_glb(path))
+    except OSError:
+        return False
+
+
+def fbx_to_glb(path: str) -> str:
+    """Converts an FBX file to GLB (cached by file path, size and modification time). Returns the GLB path."""
+    destination = _cached_glb(path)
     if not os.path.isfile(destination):
         _run_blender(_IMPORT_SCRIPT, [os.path.abspath(path), destination])
         if not os.path.isfile(destination):

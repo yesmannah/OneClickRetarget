@@ -5,6 +5,7 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 QtWidgets = pytest.importorskip("PySide6.QtWidgets")
+from PySide6 import QtCore  # noqa: E402
 
 from conftest import sample  # noqa: E402
 
@@ -156,7 +157,14 @@ def test_animations_from_the_source_folder(window, tmp_path):
     window.folder_box.setChecked(True)
     try:
         window.load(0, str(folder / "Walk.glb"))
-        assert window.animation_list.count() == 1 and window.current is None
+        # every other character file of the folder is listed at once, greyed and with a gauge, before it is read
+        assert window.current is None
+        assert [window.animation_list.item(row).text() for row in range(window.animation_list.count())] == ["Walk", "other_character", "take_002", "take_003"]
+        for row in (1, 2, 3):
+            item = window.animation_list.item(row)
+            assert not item.flags() & QtCore.Qt.ItemFlag.ItemIsSelectable
+            assert window.animation_list.itemWidget(item).findChild(QtWidgets.QProgressBar) is not None
+        assert window.selected_animations() == [] and not window.load_gauge.isVisibleTo(window) and window.left_panel.isEnabled()
         deadline = time.time() + 30.0
         while window._scan is not None and time.time() < deadline:
             QtWidgets.QApplication.processEvents()
@@ -166,6 +174,7 @@ def test_animations_from_the_source_folder(window, tmp_path):
         names = [window.animation_list.item(row).text() for row in range(window.animation_list.count())]
         assert names == ["Walk", "take_002", "take_003"]
         assert [animation.name for animation in window.session.source.animations] == names
+        assert all(window.animation_list.itemWidget(window.animation_list.item(row)) is None for row in range(3))
         text = window.log.toPlainText()
         assert "2 more animations with the same bones" in text and "other_character.glb'" in text
         # the added animations play and can be retargeted like the ones inside the file

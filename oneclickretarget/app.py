@@ -29,8 +29,10 @@ from PySide6.QtWidgets import (
     QLayout,
     QLineEdit,
     QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QPlainTextEdit,
+    QProgressBar,
     QProgressDialog,
     QPushButton,
     QScrollArea,
@@ -46,7 +48,7 @@ from PySide6.QtWidgets import (
 from . import __version__, theme
 from .characterizer import MANUAL_BONE_LABELS, ManualBones, manual_bones_from_definition
 from .formats import FILE_FILTER, READ_EXTENSIONS, WRITE_FORMATS, default_write_format, load_character
-from .io_fbx import find_blender
+from .io_fbx import fbx_is_cached, find_blender
 from .session import Session, add_animation_file, read_animation_file, rest_height, sibling_files
 from .skeleton import Animation, Character, forward_kinematics
 from .viewport import Viewport, configure_surface_format
@@ -294,6 +296,47 @@ class ExportDialog(QDialog):
             self.folder_edit.setText(folder)
 
 
+GAUGE_STYLE = (
+    "QProgressBar { background: #3a3d44; border: none; border-radius: 3px; }"
+    "QProgressBar::chunk { background: #0a78e6; border-radius: 3px; }"
+)
+
+
+class LoadClock:
+    """Guesses how long reading a file takes, for the gauges. Only a conversion through Blender is slow.
+
+    Nothing reports real progress while a file is read, so a gauge shows the time that has passed against the time
+    files of that size took before. It stops at 95 % until the file is really done.
+    """
+
+    def __init__(self) -> None:
+        self.blender_start = 2.5  # seconds Blender needs to start and to import an empty file
+        self.blender_per_megabyte = 0.4
+
+    def expected(self, path: str) -> float:
+        try:
+            megabytes = os.path.getsize(path) / 1e6
+        except OSError:
+            megabytes = 1.0
+        if path.lower().endswith(".fbx") and not fbx_is_cached(path):
+            return self.blender_start + self.blender_per_megabyte * megabytes
+        return 0.15 + 0.05 * megabytes
+
+    def learn(self, path: str, was_cached: bool, seconds: float) -> None:
+        if not path.lower().endswith(".fbx") or was_cached:
+            return
+        try:
+            megabytes = max(os.path.getsize(path) / 1e6, 0.05)
+        except OSError:
+            return
+        measured = max((seconds - self.blender_start) / megabytes, 0.02)
+        self.blender_per_megabyte = 0.5 * (self.blender_per_megabyte + measured)
+
+    @staticmethod
+    def percent(started: float, expected: float) -> int:
+        return int(min(95.0, 100.0 * (time.perf_counter() - started) / max(expected, 0.05)))
+
+
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -395,6 +438,9 @@ class MainWindow(QMainWindow):
         self._scan_id = 0
         self._scan: dict | None = None
         self._scan_results: queue.Queue = queue.Queue()
+        self._clock = LoadClock()
+        self._loading = False
+        self._closed = False
         self.stay_box.toggled.connect(self.view_changed)
         preview.add_row("Stay in Place", self.stay_box, "Keep animations that walk away in view by holding the character in its spot. Does not affect the saved animations.")
         details_layout.addWidget(preview)
@@ -504,6 +550,7 @@ class MainWindow(QMainWindow):
         lower_layout.addWidget(self.log, 2)
 
         left = QSplitter(Qt.Orientation.Vertical)
+        self.left_panel = left
         left.addWidget(scroll)
         left.addWidget(lower)
         left.setChildrenCollapsible(False)
@@ -529,6 +576,14 @@ class MainWindow(QMainWindow):
         self.status.setStyleSheet("color: #9cc8ff; background: transparent;")
         self.status.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         overlay.addWidget(self.status)
+        self.load_gauge = QProgressBar()
+        self.load_gauge.setRange(0, 100)
+        self.load_gauge.setTextVisible(False)
+        self.load_gauge.setFixedSize(320, 8)
+        self.load_gauge.setStyleSheet(GAUGE_STYLE)
+        self.load_gauge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.load_gauge.hide()
+        overlay.addWidget(self.load_gauge, 0, Qt.AlignmentFlag.AlignLeft)
         overlay.addStretch(1)
         self.gizmo = AxisGizmo(self.viewport)
         overlay.addWidget(self.gizmo, 0, Qt.AlignmentFlag.AlignLeft)
@@ -621,24 +676,61 @@ class MainWindow(QMainWindow):
             self.load(slot, path)
 
     def load(self, slot: int, path: str) -> None:
-        role = "Source" if slot == 0 else "Target"
-        self.settings.setValue("last_folder", os.path.dirname(path))
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            if path.lower().endswith(".fbx"):
-                self.status.setText(f"Converting '{os.path.basename(path)}' with Blender...")
-                QApplication.processEvents()
-            character = load_character(path)
-        except Exception as error:
-            self.write_log(f"ERROR: {role} '{os.path.basename(path)}' could not be loaded: {error}")
-            self.status.setText(f"'{os.path.basename(path)}' could not be loaded. See the log.")
+        """Reads a character file on a worker thread; the window keeps running and shows a gauge meanwhile.
+
+        Returns when the character is in the window. The panel on the left is locked until then.
+        """
+        if self._loading or self._closed:
             return
+        role = "Source" if slot == 0 else "Target"
+        name = os.path.basename(path)
+        self.settings.setValue("last_folder", os.path.dirname(path))
+        result: dict = {}
+
+        def work() -> None:
+            try:
+                result["character"] = load_character(path)
+            except Exception as error:
+                result["error"] = error
+
+        through_blender = path.lower().endswith(".fbx") and not fbx_is_cached(path)
+        expected = self._clock.expected(path)
+        started = time.perf_counter()
+        self._loading = True
+        self.left_panel.setEnabled(False)
+        self.load_gauge.setValue(0)
+        self.load_gauge.show()
+        thread = threading.Thread(target=work, daemon=True)
+        thread.start()
+        try:
+            while thread.is_alive():
+                seconds = time.perf_counter() - started
+                self.status.setText(
+                    (f"Converting {role.lower()} '{name}' with Blender..." if through_blender else f"Loading {role.lower()} '{name}'...") + f"   {seconds:.0f} s"
+                )
+                self.load_gauge.setValue(LoadClock.percent(started, expected))
+                QApplication.processEvents()
+                thread.join(0.01)
         finally:
-            QApplication.restoreOverrideCursor()
-        self.set_character(slot, character)
+            self._loading = False
+            self.left_panel.setEnabled(True)
+            self.load_gauge.hide()
+        self._clock.learn(path, not through_blender, time.perf_counter() - started)
+        if self._closed:
+            return
+        if "character" not in result:
+            self.write_log(f"ERROR: {role} '{name}' could not be loaded: {result.get('error')}")
+            self.status.setText(f"'{name}' could not be loaded. See the log.")
+            return
+        self.set_character(slot, result["character"])
         self.rebuild()
         if slot == 0:
             self.scan_source_folder()
+
+    def closeEvent(self, event) -> None:
+        self._closed = True
+        self._scan_id += 1
+        super().closeEvent(event)
 
     # ------------------------------------------- animations in the source's folder
 
@@ -659,7 +751,10 @@ class MainWindow(QMainWindow):
         if not paths:
             return
         scan_id = self._scan_id
-        self._scan = {"id": scan_id, "total": len(paths), "done": 0, "added": 0, "skipped": [], "folder": os.path.dirname(source.path)}
+        self._scan = {
+            "id": scan_id, "source": source, "total": len(paths), "done": 0, "added": 0, "skipped": [], "folder": os.path.dirname(source.path),
+            "pending": list(paths), "started": time.perf_counter(), "expected": self._clock.expected(paths[0]), "cached": fbx_is_cached(paths[0]),
+        }
         taken = {animation.name for animation in source.animations}
 
         def work() -> None:
@@ -674,12 +769,62 @@ class MainWindow(QMainWindow):
                 self._scan_results.put((scan_id, source, found, [] if found else notes))
 
         threading.Thread(target=work, daemon=True).start()
+        self.add_pending_rows()
+        self.filter_animations()
         self.update_animations_heading()
+
+    def add_pending_rows(self) -> None:
+        """One greyed row per file of the folder that is not read yet, each with a small gauge at its right end.
+
+        They stand below the animations, in the order the files are read, so a row of the list is still the index of
+        an animation.
+        """
+        scan = self._scan
+        if scan is None or scan["source"] is not self.session.source:
+            return
+        for path in scan["pending"]:
+            item = QListWidgetItem(os.path.splitext(os.path.basename(path))[0])
+            item.setFlags(Qt.ItemFlag.NoItemFlags)  # cannot be clicked or selected yet
+            item.setForeground(QColor("#8b8f98"))
+            item.setToolTip(f"Waiting to be read: {os.path.basename(path)}")
+            self.animation_list.addItem(item)
+            holder = QWidget()
+            holder.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            holder.setStyleSheet("background: transparent;")
+            row = QHBoxLayout(holder)
+            row.setContentsMargins(0, 0, 12, 0)
+            row.addStretch(1)
+            gauge = QProgressBar()
+            gauge.setRange(0, 100)
+            gauge.setTextVisible(False)
+            gauge.setFixedSize(76, 6)
+            gauge.setStyleSheet(GAUGE_STYLE)
+            row.addWidget(gauge)
+            self.animation_list.setItemWidget(item, holder)
+
+    def pending_gauge(self) -> QProgressBar | None:
+        """The gauge of the file that is being read now: the first row below the animations."""
+        scan, source = self._scan, self.session.source
+        if scan is None or source is None or scan["source"] is not source or not scan["pending"]:
+            return None
+        item = self.animation_list.item(len(source.animations))
+        holder = self.animation_list.itemWidget(item) if item else None
+        return holder.findChild(QProgressBar) if holder else None
+
+    def remove_pending_rows(self) -> None:
+        source = self.session.source
+        first = len(source.animations) if source else 0
+        while self.animation_list.count() > first:
+            item = self.animation_list.item(self.animation_list.count() - 1)
+            self.animation_list.removeItemWidget(item)
+            self.animation_list.takeItem(self.animation_list.count() - 1)
 
     def stop_folder_scan(self) -> None:
         """Abandons a running scan. Animations that are already in the list stay."""
         self._scan_id += 1
         if self._scan is not None:
+            if self._scan["source"] is self.session.source:
+                self.remove_pending_rows()
             self._scan = None
             self.update_animations_heading()
 
@@ -696,13 +841,25 @@ class MainWindow(QMainWindow):
                 continue
             scan["done"] += 1
             scan["skipped"] += notes
+            # the row of the file that was just read makes room for its animations (or goes, if it has none for this source)
+            row = len(source.animations)
+            placeholder = self.animation_list.item(row)
+            if placeholder is not None:
+                self.animation_list.removeItemWidget(placeholder)
+                self.animation_list.takeItem(row)
+            path = scan["pending"].pop(0)
+            self._clock.learn(path, scan["cached"], time.perf_counter() - scan["started"])
+            if scan["pending"]:
+                scan["started"] = time.perf_counter()
+                scan["expected"] = self._clock.expected(scan["pending"][0])
+                scan["cached"] = fbx_is_cached(scan["pending"][0])
             for animation in found:
                 source.animations.append(animation)
-                self.animation_list.addItem(animation.name)
+                self.animation_list.insertItem(len(source.animations) - 1, animation.name)
                 length = animation.num_frames / animation.fps if animation.fps > 0 else 0.0
-                self.animation_list.item(self.animation_list.count() - 1).setToolTip(f"{animation.num_frames} frames, {animation.fps:g} fps, {length:.2f} s")
+                self.animation_list.item(len(source.animations) - 1).setToolTip(f"{animation.num_frames} frames, {animation.fps:g} fps, {length:.2f} s")
                 scan["added"] += 1
-                changed = True
+            changed = True
             if scan["done"] < scan["total"]:
                 self.update_animations_heading()
             else:
@@ -718,8 +875,15 @@ class MainWindow(QMainWindow):
                 self.update_animations_heading()
         if changed:
             self.filter_animations()
+        gauge = self.pending_gauge()
+        if gauge is not None:
+            gauge.setValue(LoadClock.percent(self._scan["started"], self._scan["expected"]))
+            item = self.animation_list.item(len(self.session.source.animations))
+            item.setToolTip(f"Being read now: {os.path.basename(self._scan['pending'][0])}")
 
     def set_character(self, slot: int, character: Character | None) -> None:
+        if slot == 0:
+            self.stop_folder_scan()
         if slot == 0:
             self.session.source = character
             self.session.source_manual = None
@@ -747,6 +911,7 @@ class MainWindow(QMainWindow):
         self.set_character(0, target)
         self.set_character(1, source)
         self.rebuild()
+        self.scan_source_folder()
 
     def refresh_animation_list(self, keep: str | None = None) -> None:
         self.animation_list.blockSignals(True)
@@ -757,6 +922,7 @@ class MainWindow(QMainWindow):
                 self.animation_list.addItem(animation.name)
                 length = animation.num_frames / animation.fps if animation.fps > 0 else 0.0
                 self.animation_list.item(self.animation_list.count() - 1).setToolTip(f"{animation.num_frames} frames, {animation.fps:g} fps, {length:.2f} s")
+            self.add_pending_rows()
         self.animation_list.blockSignals(False)
         self.update_animations_heading()
         self.filter_animations()
@@ -814,6 +980,8 @@ class MainWindow(QMainWindow):
             event.acceptProposedAction()
 
     def dropEvent(self, event) -> None:
+        if self._loading:
+            return
         paths = [url.toLocalFile() for url in event.mimeData().urls() if url.toLocalFile().lower().endswith(READ_EXTENSIONS)]
         for path in paths[:2]:
             # fill the source first, then the target; with both set, a dropped file replaces the target
@@ -1105,6 +1273,8 @@ def run(paths: list[str] | None = None, screenshot: str | None = None) -> int:
     window.show()
     for slot, path in enumerate((paths or [])[:2]):
         window.load(slot, path)
+    if window._closed:  # closed while a file was still loading
+        return 0
     if screenshot:
         # used for testing: show a pose from the middle of the first animation, save the window as an image and quit
         def grab() -> None:
