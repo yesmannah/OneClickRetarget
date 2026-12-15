@@ -2,7 +2,7 @@
 
 A desktop program that retargets skeletal animations from one character to another without any manual rig setup, and without a game engine. Pick a source character and a target character: the program finds the body parts of both, puts the target into the source's pose, plays the source's animations on the target live, exports them, and measures how closely the result follows the source.
 
-It is a from-scratch port of the Unreal Engine plugin [One Click Retarget](https://github.com/yesmannah/OneClickRetarget). The plugin drives Unreal's IK Retargeter; this program does the math itself, so it needs neither Unreal nor any other engine.
+It is a from-scratch port of the Unreal Engine plugin [One Click Retarget](https://github.com/yesmannah/OneClickRetarget-UE5.6). The plugin drives Unreal's IK Retargeter; this program does the math itself, so it needs neither Unreal nor any other engine.
 
 ![The One Click Retarget window: the source character on the left plays an animation and the target on the right follows it](docs/preview.png)
 
@@ -10,7 +10,7 @@ Every option of the plugin that makes sense outside Unreal is here under the sam
 
 ## Running it
 
-**Packaged program (Windows):** start `OneClickRetarget.exe` in the `OneClickRetarget` folder. Nothing has to be installed. (The folder is produced by the build step below; it is not stored in the repository.)
+**Packaged program (Windows):** download `OneClickRetarget-<version>-win64.zip` from the [Releases](../../releases) page, unpack it anywhere and start `OneClickRetarget.exe` in the `OneClickRetarget` folder. Nothing has to be installed, FBX support included. Windows may ask for confirmation on the first start, because the program is not code-signed. (The zip is produced by the build step below; it is not stored in the repository.)
 
 **From source (Windows, macOS, Linux):** Python 3.10 or newer.
 

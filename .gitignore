@@ -4,3 +4,9 @@ __pycache__/
 .pytest_cache/
 build/
 dist/
+
+# secrets and local settings never belong in the repository
+.env
+.env.*
+*.pem
+*.key
