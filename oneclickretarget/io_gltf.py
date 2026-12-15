@@ -361,7 +361,7 @@ def _minimal_document(skeleton: Skeleton) -> tuple[dict, list[bytes], list[int]]
         nodes.append(node)
     roots = [bone for bone in range(skeleton.num_bones) if skeleton.parents[bone] < 0]
     doc = {
-        "asset": {"version": "2.0", "generator": "One Click Retarget Standalone"},
+        "asset": {"version": "2.0", "generator": "One Click Retarget"},
         "scene": 0,
         "scenes": [{"nodes": roots}],
         "nodes": nodes,

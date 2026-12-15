@@ -159,7 +159,7 @@ def gltf_character(name: str, skeleton: Skeleton, thickness: float, colour: tupl
     nodes.append({"name": name + "_mesh", "mesh": 0, "skin": 0})
     roots = [bone for bone in range(skeleton.num_bones) if skeleton.parents[bone] < 0]
     doc = {
-        "asset": {"version": "2.0", "generator": "One Click Retarget Standalone sample generator"},
+        "asset": {"version": "2.0", "generator": "One Click Retarget sample generator"},
         "scene": 0,
         "scenes": [{"name": name, "nodes": roots + [mesh_node]}],
         "nodes": nodes,
