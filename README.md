@@ -138,6 +138,8 @@ What `Enable IK` buys on the same pair: without IK, hands and feet end up as far
 
 On the Blender meta-rig, the one skeleton above that was not made for this program, automatic detection found the pelvis, spine, clavicles, arms and legs, but took the `face` bone for the head (no bone in it is called "head") and found no fingers (they hang off palm bones, not off the hand). The head was fixed by picking it by hand.
 
+Besides the chains, the verification compares the **body as a whole**: a frame built from the hips (right to left) and the spine (pelvis to chest) on the source and on the result. Bone directions can agree while the whole body faces the other way; this measure catches that, and the report warns above 45 degrees. Over the 74 pairs of free characters below the largest value is 27.8 degrees (BVH dancer onto the cartoon robot, whose hips and spine are built differently); pairs of similar rigs stay under 5 degrees. The comparison is made in the program's working space, where a character that faces backwards in its file has been turned around; exported files keep their own space.
+
 ### Free characters from the web
 
 Fourteen free sample files with different bone structures were downloaded (three.js examples, Khronos glTF sample assets, pixiv three-vrm, Babylon.js assets) and every source was retargeted to every target, exported and measured on the files read back: **74 pairs, all within tolerance, largest error 0.58 deg.**
@@ -256,7 +258,7 @@ Code map: `characterizer.py` (step 2), `retarget.py` (steps 3 to 5), `verify.py`
 
 ```
 .venv\Scripts\pip install -r requirements-dev.txt
-.venv\Scripts\python -m pytest tests                  (59 tests: math, detection, pose alignment, transfer, IK, root motion, error metric, files, window)
+.venv\Scripts\python -m pytest tests                  (61 tests: math, detection, pose alignment, transfer, IK, root motion, error metric, files, window)
 .venv\Scripts\python tools\make_sample_rigs.py        (regenerates samples/)
 .venv\Scripts\python -m PyInstaller --noconfirm --windowed --name OneClickRetarget --exclude-module tkinter run.py
 ```

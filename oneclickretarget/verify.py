@@ -3,6 +3,8 @@
 - Chains with the same number of bones: the direction of every bone is compared with its source bone.
 - Chains with different bone counts, or a single bone ("ends"): the first and the last bone have to turn exactly
   as far as their source bones do over the animation. Bones in between have no partner to compare with.
+- The body as a whole: a frame built from the hips (right to left) and the spine (pelvis to chest) is compared between
+  source and result. Bone directions alone can agree while the whole body faces the other way; this catches it.
 """
 from __future__ import annotations
 
@@ -40,6 +42,8 @@ class Report:
     mean_error_degrees: float = 0.0
     max_error_degrees: float = 0.0
     verified_on: str = ""
+    # largest angle between the body frame (hips and spine) of the source and of the result; -1 if not measured
+    body_orientation_degrees: float = -1.0
 
     def to_string(self, tolerance_degrees: float) -> str:
         lines = ["RESULT: retarget finished." if self.success else "RESULT: retarget FAILED."]
@@ -57,6 +61,11 @@ class Report:
                 f"Error on the {len(self.chain_errors)} measured chains ({num_exact} bone by bone, {num_ends} at their ends): "
                 f"mean {self.mean_error_degrees:.3f} deg, max {self.max_error_degrees:.3f} deg (tolerance {tolerance_degrees:.2f} deg)."
             )
+            if self.body_orientation_degrees >= 0.0:
+                lines.append(
+                    f"Body orientation (hips and spine as a whole) differs from the source by at most {self.body_orientation_degrees:.1f} deg "
+                    f"(above {BODY_ORIENTATION_LIMIT:.0f} deg the body faces another way; smaller values come from different proportions)."
+                )
             if self.within_tolerance:
                 lines.append("VERDICT: every measured chain follows the source within the tolerance.")
             elif self.max_error_degrees <= tolerance_degrees:
@@ -78,6 +87,32 @@ class Report:
         elif self.success:
             lines.append("Accuracy was not measured.")
         return "\n".join(lines)
+
+
+BODY_ORIENTATION_LIMIT = 45.0
+
+
+def _body_frame(pos: np.ndarray, pelvis: int, chest: int, left: int, right: int) -> tuple[np.ndarray, np.ndarray]:
+    """Rotation matrices [F, 3, 3] of the body (columns: right hip to left hip, forward, pelvis to chest) and a valid mask."""
+    across, ok_across = normalize(pos[:, left] - pos[:, right])
+    up, ok_up = normalize(pos[:, chest] - pos[:, pelvis])
+    forward, ok_forward = normalize(np.cross(across, up))
+    up = np.cross(forward, across)
+    return np.stack([across, forward, up], axis=-1), ok_across & ok_up & ok_forward
+
+
+def _body_bones(retargeter: Retargeter) -> tuple[list[str], list[str]] | None:
+    """Names of pelvis, chest, left thigh and right thigh on the source and on the target."""
+    names = []
+    for skeleton, chains, pelvis in (
+        (retargeter.source, retargeter.source_chains, retargeter.source_pelvis),
+        (retargeter.target, retargeter.target_chains, retargeter.target_pelvis),
+    ):
+        if not all(chains.get(key) for key in ("Spine", "LeftLeg", "RightLeg")):
+            return None
+        bones = (pelvis, chains["Spine"][-1], chains["LeftLeg"][0], chains["RightLeg"][0])
+        names.append([skeleton.names[bone] for bone in bones])
+    return names[0], names[1]
 
 
 @dataclass
@@ -138,6 +173,7 @@ def verify_animations(
     source = retargeter.source
     probes = build_probes(retargeter)
     num_samples = max(1, samples_per_animation)
+    body = _body_bones(retargeter)
 
     for source_animation, result_skeleton, result_animation in pairs:
         length = min(source_animation.duration, result_animation.duration)
@@ -146,6 +182,18 @@ def verify_animations(
         tt, tr, ts = sample_animation(result_animation, times)
         source_pos, source_rot, _ = forward_kinematics(source, sr, st, ss)
         target_pos, target_rot, _ = forward_kinematics(result_skeleton, tr, tt, ts)
+
+        if body is not None:
+            source_body = [source.index(name) for name in body[0]]
+            target_body = [result_skeleton.index(name) for name in body[1]]
+            if min(source_body + target_body) >= 0:
+                source_frame, source_ok = _body_frame(source_pos, *source_body)
+                target_frame, target_ok = _body_frame(target_pos, *target_body)
+                valid = source_ok & target_ok
+                if np.any(valid):
+                    between = np.einsum("fij,fij->f", source_frame, target_frame)  # trace of A^T B
+                    degrees = np.degrees(np.arccos(np.clip((between - 1.0) / 2.0, -1.0, 1.0)))[valid]
+                    report.body_orientation_degrees = max(report.body_orientation_degrees, float(degrees.max()))
 
         sampled = False
         for probe in probes:
@@ -207,3 +255,9 @@ def verify_animations(
     if total_samples > 0:
         report.mean_error_degrees = total / total_samples
         report.within_tolerance = report.max_error_degrees <= tolerance_degrees and not report.unmapped_target_chains
+    if report.body_orientation_degrees > BODY_ORIENTATION_LIMIT:
+        report.within_tolerance = False
+        report.messages.append(
+            f"WARNING: the body of the result faces {report.body_orientation_degrees:.0f} deg away from the source "
+            "(hips and spine as a whole). Check which way the characters face in their reference poses."
+        )

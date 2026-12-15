@@ -314,3 +314,34 @@ def test_constrained_helper_bones_follow_their_source_bone():
 
     # rotation with weight 0.5: half of what the source turned
     assert abs(qangle(out_r[1, 5], skeleton.ref_r[5]) - 35.0) < 1e-4
+
+
+def test_body_orientation_catches_a_body_that_faces_the_other_way():
+    """Bone directions of the spine and legs can agree while the body is turned around; the body frame is not fooled."""
+    from oneclickretarget.verify import _body_frame
+
+    # pelvis, chest, left thigh, right thigh
+    pos = np.array([[[0.0, 1.0, 0.0], [0.0, 1.5, 0.0], [0.1, 0.95, 0.0], [-0.1, 0.95, 0.0]]])
+    turned = pos * [-1.0, 1.0, -1.0]  # half a turn around the vertical axis: the spine still points up
+    frame, ok = _body_frame(pos, 0, 1, 2, 3)
+    other, _ = _body_frame(turned, 0, 1, 2, 3)
+    assert ok[0]
+
+    def degrees(a, b):
+        return np.degrees(np.arccos(np.clip((np.einsum("fij,fij->f", a, b) - 1.0) / 2.0, -1.0, 1.0)))[0]
+
+    assert degrees(frame, frame) < 1e-4
+    assert abs(degrees(frame, other) - 180.0) < 1e-4
+
+
+def test_report_carries_the_body_orientation():
+    session = Session()
+    session.source = load_character(sample("alpha.glb"))
+    session.target = load_character(sample("beta.glb"))
+    assert session.build()
+    report = Report()
+    retargeter = session.retargeter
+    animation = session.source.animations[0]
+    result, _ = session.retarget_animation(animation)
+    verify_animations(retargeter, [(animation, session.target.skeleton, result)], report)
+    assert 0.0 <= report.body_orientation_degrees < 30.0
