@@ -316,6 +316,7 @@ class MainWindow(QMainWindow):
 
         characters = Category("Characters")
         self.path_edits: list[QLineEdit] = []
+        self.clear_buttons: list[QPushButton] = []
         for slot, role in enumerate(("Source", "Target")):
             row = QHBoxLayout()
             row.setSpacing(4)
@@ -327,9 +328,17 @@ class MainWindow(QMainWindow):
             button.setFixedWidth(34)
             button.setToolTip(f"Pick the {role.lower()} character file.")
             button.clicked.connect(lambda _checked=False, s=slot: self.browse_character(s))
+            clear = QPushButton("\u2715")
+            clear.setObjectName("small")
+            clear.setFixedWidth(30)
+            clear.setEnabled(False)
+            clear.setToolTip(f"Remove the {role.lower()} character from the window. The file itself is not touched.")
+            clear.clicked.connect(lambda _checked=False, s=slot: self.clear_character(s))
             row.addWidget(edit, 1)
             row.addWidget(button)
+            row.addWidget(clear)
             self.path_edits.append(edit)
+            self.clear_buttons.append(clear)
             characters.add_row(
                 f"{role} Character", row,
                 "The character the animations come from." if slot == 0 else "The character the animations are retargeted to.", stretch=True,
@@ -618,10 +627,20 @@ class MainWindow(QMainWindow):
             self.session.target = character
             self.session.target_manual = None
         self.path_edits[slot].setText(character.path if character else "")
+        self.clear_buttons[slot].setEnabled(character is not None)
         self.bone_panels[slot].set_bone_names(character.skeleton.names if character else [])
         self.viewport.set_character(slot, character)
         if slot == 0:
             self.refresh_animation_list()
+
+    def clear_character(self, slot: int) -> None:
+        """Empties the source or the target slot. Nothing on disk changes."""
+        character = self.session.source if slot == 0 else self.session.target
+        if character is None:
+            return
+        self.set_character(slot, None)
+        self.write_log(f"{'Source' if slot == 0 else 'Target'} '{character.name}' was removed from the window.")
+        self.rebuild()
 
     def swap(self) -> None:
         source, target = self.session.source, self.session.target

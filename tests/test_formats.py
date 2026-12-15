@@ -134,3 +134,75 @@ def test_command_line_takes_add_more_than_once():
 
     arguments = build_parser().parse_args(["a.glb", "b.glb", "--add", "one.fbx", "--add", "two.fbx", "three.fbx"])
     assert arguments.add == ["one.fbx", "two.fbx", "three.fbx"]
+
+
+def _bind_error(character) -> float:
+    """How far the mesh is from its bones in the reference pose (0 when they fit)."""
+    from oneclickretarget.skeleton import global_matrices
+
+    skeleton = character.skeleton
+    matrices = global_matrices(*forward_kinematics(skeleton, skeleton.ref_r))
+    mesh = character.meshes[0]
+    return float(np.abs(matrices[mesh.bone_indices] @ mesh.inverse_bind - np.eye(4)).max())
+
+
+def test_reference_pose_lying_down_under_a_standing_mesh_is_stood_upright(tmp_path):
+    """Some FBX files come out of Blender with the skeleton's rest pose on its back and the mesh upright."""
+    from oneclickretarget import formats
+    from oneclickretarget.mathutil import qfrom_axis_angle, qmul, qrot
+
+    character = load_gltf(sample("alpha.glb"))
+    skeleton = character.skeleton
+    standing, _, _ = forward_kinematics(skeleton, skeleton.ref_r)
+    lie_down = qfrom_axis_angle([1.0, 0.0, 0.0], 90.0)
+    lying = np.eye(4)
+    lying[:3, :3] = [[1, 0, 0], [0, 0, -1], [0, 1, 0]]
+    # the file: bones and bind matrices lie down together, the vertices stay where they were
+    skeleton.ref_r[0] = qmul(lie_down, skeleton.ref_r[0])
+    skeleton.ref_t[0] = qrot(lie_down, skeleton.ref_t[0])
+    mesh = character.meshes[0]
+    mesh.inverse_bind = mesh.inverse_bind @ np.linalg.inv(lying)
+    doc, buffers = character.payload["doc"], character.payload["buffers"]
+    node = doc["nodes"][character.payload["bone_nodes"][0]]
+    node["rotation"] = [float(v) for v in skeleton.ref_r[0]]
+    node["translation"] = [float(v) for v in skeleton.ref_t[0]]
+    raw = np.ascontiguousarray(mesh.inverse_bind.transpose(0, 2, 1), dtype="<f4").tobytes()
+    buffers.append(raw)
+    doc["bufferViews"].append({"buffer": len(buffers) - 1, "byteOffset": 0, "byteLength": len(raw)})
+    doc["accessors"].append({"bufferView": len(doc["bufferViews"]) - 1, "componentType": 5126, "count": len(mesh.inverse_bind), "type": "MAT4"})
+    doc["skins"][0]["inverseBindMatrices"] = len(doc["accessors"]) - 1
+    assert _bind_error(character) < 1e-4  # fits at rest, but the bones are not where the vertices are
+
+    formats._fix_up_axis(character)
+    assert any("stood upright to fit the mesh" in note for note in character.notes)
+    assert np.allclose(skeleton.world_rot, [0, 0, 0, 1])
+    fixed, _, _ = forward_kinematics(skeleton, skeleton.ref_r)
+    assert np.allclose(fixed, standing, atol=1e-5)
+    assert _bind_error(character) < 1e-4
+
+    # and the saved file is right as well
+    path = str(tmp_path / "fixed.glb")
+    export_gltf(character, character.animations[:1], path)
+    again = load_character(path)
+    assert not any("upright" in note for note in again.notes)
+    assert _bind_error(again) < 1e-4
+    assert np.allclose(forward_kinematics(again.skeleton, again.skeleton.ref_r)[0], standing, atol=1e-5)
+
+
+def test_skeleton_and_mesh_both_z_up_keep_the_files_axes():
+    from oneclickretarget import formats
+    from oneclickretarget.mathutil import qfrom_axis_angle, qmul, qrot
+
+    character = load_gltf(sample("alpha.glb"))
+    skeleton = character.skeleton
+    lie_down = qfrom_axis_angle([1.0, 0.0, 0.0], 90.0)
+    lying = np.eye(4)
+    lying[:3, :3] = [[1, 0, 0], [0, 0, -1], [0, 1, 0]]
+    skeleton.ref_r[0] = qmul(lie_down, skeleton.ref_r[0])
+    skeleton.ref_t[0] = qrot(lie_down, skeleton.ref_t[0])
+    mesh = character.meshes[0]
+    mesh.inverse_bind = mesh.inverse_bind @ np.linalg.inv(lying)
+    mesh.positions = (mesh.positions.astype(np.float64) @ lying[:3, :3].T).astype(np.float32)
+    formats._fix_up_axis(character)
+    assert any("uses Z as its up axis" in note for note in character.notes)
+    assert not np.allclose(skeleton.world_rot, [0, 0, 0, 1])

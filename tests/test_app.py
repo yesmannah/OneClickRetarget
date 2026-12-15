@@ -74,6 +74,23 @@ def test_swap(window):
     assert window.animation_list.count() == 4
 
 
+def test_clear_source_and_target(window):
+    from conftest import sample as sample_file
+
+    assert window.clear_buttons[0].isEnabled() and window.clear_buttons[1].isEnabled()
+    window.clear_character(1)
+    assert window.session.target is None and window.session.retargeter is None
+    assert window.path_edits[1].text() == "" and not window.clear_buttons[1].isEnabled()
+    assert window.animation_list.count() == 4  # the source is still there
+    assert not window.export_button.isEnabled()
+    window.clear_character(0)
+    assert window.session.source is None and window.animation_list.count() == 0 and window.current is None
+    window.clear_character(0)  # nothing left to remove: no error
+    window.load(0, sample_file("alpha.glb"))
+    window.load(1, sample_file("beta.glb"))
+    assert window.session.retargeter is not None and window.animation_list.count() == 4
+
+
 def test_export_from_the_window(window, tmp_path, monkeypatch):
     from oneclickretarget import app as app_module
 

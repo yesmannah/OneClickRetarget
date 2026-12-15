@@ -26,10 +26,17 @@ bpy.ops.import_scene.fbx(filepath=source)
 arguments = dict(filepath=destination, export_format="GLB", export_animations=True)
 extras = dict(export_animation_mode="ACTIONS", export_force_sampling=True, export_optimize_animation_size=False,
               export_anim_slide_to_zero=True)
-try:
-    bpy.ops.export_scene.gltf(**arguments, **extras)
-except TypeError:
-    bpy.ops.export_scene.gltf(**arguments)
+# Blender's glTF writer can fail on a material (a texture file that is missing, for example): the bones and the
+# animation matter more than the materials, so the file is then written without them.
+attempts = [dict(arguments, **extras), arguments, dict(arguments, **extras, export_materials="NONE"),
+            dict(arguments, export_materials="NONE")]
+for number, attempt in enumerate(attempts):
+    try:
+        bpy.ops.export_scene.gltf(**attempt)
+        break
+    except Exception:
+        if number == len(attempts) - 1:
+            raise
 """
 
 _EXPORT_SCRIPT = r"""

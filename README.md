@@ -26,7 +26,7 @@ To try it straight away, load `samples/alpha.glb` as the source and `samples/bet
 
 ## Usage
 
-1. **Source Character** and **Target Character** (category *Characters*, top left): press **...** for each, or drop files on the window (the first becomes the source, the second the target). If they ended up the wrong way round, press **Swap Source / Target**.
+1. **Source Character** and **Target Character** (category *Characters*, top left): press **...** for each, or drop files on the window (the first becomes the source, the second the target). If they ended up the wrong way round, press **Swap Source / Target**. The **✕** button next to a file removes that character from the window again (the file is not touched).
 2. The preview shows both characters side by side, source on the left, target on the right. The source stands in its own **reference pose**, and the target is automatically put into **the same pose** (if the source is in an A-pose, a target modelled in a T-pose becomes an A-pose too).
 3. The list on the left shows **only the animations of the source**. Click one and the source plays it while the target follows live. The search box above the list narrows it down (hidden animations are not retargeted). **Add Files...** loads more animations for the source from other files that use the same bone names (one BVH or FBX per animation, for example).
 4. Select the animations to save (Ctrl or Shift for several, Ctrl+A for all) and press **Retarget N Animations...**
@@ -88,7 +88,7 @@ Any target can be written in any format, whatever it was loaded from.
 
 FBX is a closed format; reading it reliably needs Autodesk's SDK or a complete reimplementation, and Blender already has one. Blender is found automatically in its usual install folder; set the environment variable `OCR_BLENDER` to the path of the Blender executable to use a particular one. An FBX written this way has been through Blender's importer and exporter: bone orientations follow Blender's conventions and animations start at frame 1. The motion is the same (see the measurements below). All FBX code lives in `oneclickretarget/io_fbx.py`.
 
-Conventions: the program works with Y up, the character facing +Z. A file that uses Z as its up axis is stood upright automatically, and a character whose bone names (`left` / `right`, `_l` / `_r`, `.L` / `.R`) show that it faces the other way is turned around. Neither changes the exported data: files are written in their own space.
+Conventions: the program works with Y up, the character facing +Z. A file that uses Z as its up axis is stood upright automatically, and a character whose bone names (`left` / `right`, `_l` / `_r`, `.L` / `.R`) show that it faces the other way is turned around. Neither changes the exported data: files are written in their own space. One exception: some FBX files (Character Creator characters, for example) come out of Blender with the skeleton's reference pose lying on its back while the mesh stands upright, because the bind pose stored in the file disagrees with its own bones. The program notices that the mesh only fits the bones once they are stood up, turns the reference pose upright and re-binds the mesh to it; exported files carry the corrected pose. The log says so when it happens. If Blender cannot write the materials of an FBX (a missing texture file, for example), the file is read without materials.
 
 ## Reading the result log
 
@@ -227,7 +227,7 @@ Code map: `characterizer.py` (step 2), `retarget.py` (steps 3 to 5), `verify.py`
 
 ```
 .venv\Scripts\pip install -r requirements-dev.txt
-.venv\Scripts\python -m pytest tests                  (51 tests: math, detection, pose alignment, transfer, IK, root motion, error metric, files, window)
+.venv\Scripts\python -m pytest tests                  (54 tests: math, detection, pose alignment, transfer, IK, root motion, error metric, files, window)
 .venv\Scripts\python tools\make_sample_rigs.py        (regenerates samples/)
 .venv\Scripts\python -m PyInstaller --noconfirm --windowed --name OneClickRetarget --exclude-module tkinter run.py
 ```
