@@ -42,6 +42,7 @@ for number, attempt in enumerate(attempts):
 _EXPORT_SCRIPT = r"""
 import sys
 import bpy
+from mathutils import Matrix
 
 source, destination, fps = sys.argv[sys.argv.index("--") + 1:][:3]
 bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -57,6 +58,27 @@ for action in bpy.data.actions:
 if start is not None:
     bpy.context.scene.frame_start = int(start)
     bpy.context.scene.frame_end = int(round(end))
+# A scaled armature object (0.01 on characters made in centimetres) makes Unreal reject the bind pose and take the first
+# frame of the animation as the reference pose instead. The scale is moved into the bones, the meshes and the keys.
+for armature in [item for item in bpy.data.objects if item.type == "ARMATURE"]:
+    factor = armature.scale[0]
+    if abs(factor - 1.0) < 1e-6 or max(abs(value - factor) for value in armature.scale) > 1e-6 * abs(factor):
+        continue
+    bpy.ops.object.select_all(action="DESELECT")
+    armature.select_set(True)
+    bpy.context.view_layer.objects.active = armature
+    bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+    for child in armature.children:  # Blender gave the children the scale the armature lost
+        if child.type == "MESH" and child.data.users == 1:
+            child.data.transform(Matrix.Diagonal(child.scale).to_4x4(), shape_keys=True)
+            child.scale = (1.0, 1.0, 1.0)
+    for action in bpy.data.actions:
+        for curve in action.fcurves:
+            if curve.data_path.startswith("pose.bones") and curve.data_path.endswith(".location"):
+                for key in curve.keyframe_points:
+                    key.co[1] *= factor
+                    key.handle_left[1] *= factor
+                    key.handle_right[1] *= factor
 bpy.ops.export_scene.fbx(filepath=destination, add_leaf_bones=False, bake_anim=True, bake_anim_use_nla_strips=False,
                          bake_anim_use_all_actions=True, bake_anim_simplify_factor=0.0, bake_anim_force_startend_keying=True)
 """
