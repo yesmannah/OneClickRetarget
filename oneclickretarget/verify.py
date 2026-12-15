@@ -105,7 +105,8 @@ def build_probes(retargeter: Retargeter) -> list[_Probe]:
         if not probe.segments:
             probe.turns.append((source.names[pair.source_bones[0]], target.names[pair.target_bones[0]]))
             # a target chain of one bone can only follow one source bone: it is given the first one
-            if len(pair.target_bones) > 1:
+            # the tip of a BVH branch ("End Site") is a point without a rotation of its own: nothing to compare there
+            if len(pair.target_bones) > 1 and pair.target_bones[-1] not in target.end_sites:
                 probe.turns.append((source.names[pair.source_bones[-1]], target.names[pair.target_bones[-1]]))
         probes.append(probe)
     return probes

@@ -206,3 +206,15 @@ def test_skeleton_and_mesh_both_z_up_keep_the_files_axes():
     formats._fix_up_axis(character)
     assert any("uses Z as its up axis" in note for note in character.notes)
     assert not np.allclose(skeleton.world_rot, [0, 0, 0, 1])
+
+
+def test_export_reports_every_step(tmp_path):
+    session = Session()
+    session.source = load_character(sample("alpha.glb"))
+    session.target = load_character(sample("beta.glb"))
+    assert session.build()
+    seen = []
+    report = session.export(session.source.animations[:2], str(tmp_path), "glb", lambda done, total, text: seen.append((done, total, text)))
+    assert report.success
+    assert [done for done, _, _ in seen] == [0, 1, 2, 3, 4, 5, 6] and {total for _, total, _ in seen} == {6}
+    assert seen[0][2] == "Retargeting 'Walk'..." and seen[1][2].startswith("Writing 'Walk") and seen[4][2].startswith("Checking ")

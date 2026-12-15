@@ -24,8 +24,12 @@ from .skeleton import Skeleton, forward_kinematics
 
 # the part cut off by "Match Chain Bone Counts" may be at most this much of the chain's length
 MAX_TAIL_FRACTION = 0.25
-# pose alignment: beyond this the two bones are probably not the same body part
-MAX_ALIGN_DEGREES = 60.0
+# Pose alignment: beyond this the two bones are probably not the same body part.
+# The Unreal plugin stops at 60 degrees. Here the limit is wider: characters whose reference pose has the arms hanging
+# down or the fingers curled are 60 to 120 degrees away from a T-pose and are still the same body parts.
+MAX_ALIGN_DEGREES = 150.0
+# from here on the log mentions how far a chain had to be turned
+NOTABLE_ALIGN_DEGREES = 60.0
 # per-frame direction pass: beyond this it is not a leftover of moved or scaled bones
 MAX_FRAME_CORRECTION_DEGREES = 30.0
 
@@ -300,7 +304,9 @@ class Retargeter:
     def _align_target_pose(self) -> None:
         """Turns the target's retarget pose until every segment points like its source segment."""
         source_pos, _, _ = forward_kinematics(self.source, self.source_pose_r)
+        far: list[str] = []
         for pair in self.pairs:
+            furthest = 0.0
             for segment in pair.segments:
                 target_pos, target_rot, _ = forward_kinematics(self.target, self.target_pose_r)
                 source_dir, source_ok = normalize(source_pos[segment.source_to] - source_pos[segment.source_from])
@@ -317,11 +323,26 @@ class Retargeter:
                         "Check the detected bones (Pick Bones By Hand)."
                     )
                     continue
+                furthest = max(furthest, degrees)
                 self._turn_bone(self.target, self.target_pose_r, target_rot, segment.target_from, qbetween(target_dir, source_dir))
+            if furthest > NOTABLE_ALIGN_DEGREES:
+                far.append(f"{pair.name} ({furthest:.0f})")
+        if far:
+            self.note(
+                "The two reference poses are far apart in these chains (degrees the target bones were turned to match the source): "
+                + ", ".join(far) + ". That is normal when one character rests with its arms down and the other in a T-pose. "
+                "If the preview looks wrong there, check the detected bones (Pick Bones By Hand)."
+            )
 
     def _finish_setup(self) -> None:
         self.source_pose_pos, self.source_pose_rot, _ = forward_kinematics(self.source, self.source_pose_r)
         self.target_pose_pos, self.target_pose_rot, self.target_pose_scale = forward_kinematics(self.target, self.target_pose_r)
+
+        # Not in the Unreal plugin: many BVH files keep the hips at the origin in their reference pose, with the feet far
+        # below the floor, while their animations stand on the floor at height zero. Pelvis movement is measured from
+        # the reference pose, so such a character is first lifted until its reference pose stands on the floor too.
+        self.source_lift = self._lift_to_floor(self.source_pose_pos, "Source")
+        self.target_lift = self._lift_to_floor(self.target_pose_pos, "Target")
 
         # pelvis travel is scaled by leg length, which keeps the feet from sliding
         source_leg = self._leg_length(self.source_chains, self.source_pose_pos)
@@ -386,6 +407,18 @@ class Retargeter:
     def _plain_name(name: str) -> str:
         """Lower case, without a namespace such as 'mixamorig:'."""
         return re.split(r"[:|]", name)[-1].lower()
+
+    def _lift_to_floor(self, pose_pos: np.ndarray, role: str) -> np.ndarray:
+        """How far the reference pose has to be raised to stand on the floor; zero when it (nearly) does already."""
+        lowest = float(pose_pos[:, 1].min())
+        height = float(np.ptp(pose_pos[:, 1]))
+        if height <= 0.0 or abs(lowest) < 0.1 * height:
+            return np.zeros(3)
+        self.note(
+            f"{role}: the reference pose does not stand on the floor (its lowest bone is at height {lowest:.4g}). "
+            "Pelvis heights are measured as if it did, which is how files like this (most BVH files) store their animations."
+        )
+        return np.array([0.0, -lowest, 0.0])
 
     def _find_extra_bones(self) -> None:
         """Twist bones and other target bones below the pelvis that no chain drives, matched to a source bone by name."""
@@ -457,8 +490,8 @@ class Retargeter:
         wanted_pos: dict[int, np.ndarray] = {}
 
         wanted_rot[self.target_pelvis] = qmul(delta(self.source_pelvis), self.target_pose_rot[self.target_pelvis])
-        wanted_pos[self.target_pelvis] = self.target_pose_pos[self.target_pelvis] + self.translation_scale * (
-            source_pos[:, self.source_pelvis] - self.source_pose_pos[self.source_pelvis]
+        wanted_pos[self.target_pelvis] = self.target_pose_pos[self.target_pelvis] + self.target_lift + self.translation_scale * (
+            source_pos[:, self.source_pelvis] - self.source_pose_pos[self.source_pelvis] - self.source_lift
         )
         if self.root_pair is not None:
             source_root = self.root_pair.source_bones[0]

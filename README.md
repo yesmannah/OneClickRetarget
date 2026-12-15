@@ -136,6 +136,32 @@ What `Enable IK` buys on the same pair: without IK, hands and feet end up as far
 
 On the Blender meta-rig, the one skeleton above that was not made for this program, automatic detection found the pelvis, spine, clavicles, arms and legs, but took the `face` bone for the head (no bone in it is called "head") and found no fingers (they hang off palm bones, not off the hand). The head was fixed by picking it by hand.
 
+### Free characters from the web
+
+Fourteen free sample files with different bone structures were downloaded (three.js examples, Khronos glTF sample assets, pixiv three-vrm, Babylon.js assets) and every source was retargeted to every target, exported and measured on the files read back: **74 pairs, all within tolerance, largest error 0.58 deg.**
+
+| File | Rig | Result |
+|---|---|---|
+| `Xbot.glb`, `Soldier.glb`, `Michelle.glb`, `Samba Dancing.fbx` | Mixamo (Soldier faces backwards in its file) | source and target, fine |
+| `HVGirl.glb` | Mixamo with three fingers, reference pose with arms down and curled fingers | fine |
+| `readyplayer.me.glb` | Ready Player Me, reference pose with arms down | fine as a target (it has no animation) |
+| `VRM1_Constraint_Twist_Sample.vrm` (renamed `.glb`) | VRM / VRoid, 167 bones with aim, roll and cloth helper chains | fine as a target; its roll and cloth bones stay in their reference pose |
+| `CesiumMan.glb`, `RiggedFigure.glb` | 21 bones, no fingers, no collar bones | fine |
+| `pirouette.bvh` | Poser style BVH: hips at the origin, a "buttock" bone above each thigh | fine |
+| `RobotExpressive.glb` | cartoon robot: stub shoulders, forearm and hand in one bone, feet on separate IK bones outside the legs | arms, spine and head follow; **the feet do not** (they are not part of the leg hierarchy) |
+| `BrainStem.glb` | robot with one arm of two bones and one of three | **not recognised automatically** |
+| `Fox.glb` | quadruped | **not supported** (bipeds only) |
+| `kira.glb` | upper body with a single arm | **not supported** (not a whole character) |
+
+What these files changed in the program, all beyond what the Unreal plugin does:
+
+- Pose alignment went from a limit of 60 degrees (the plugin's) to 150: a reference pose with the arms down is 60 to 90 degrees from a T-pose, curled fingers more. The log lists the chains that were turned more than 60 degrees.
+- A hand is the bone several chains *of similar length* spread from. A shoulder carrying helper chains next to the arm (VRM) is no longer taken for the hand.
+- A short stub above the thigh (BVH "buttock") or above a two-bone arm is kept out of the leg / treated as the collar bone.
+- A reference pose that does not stand on the floor (BVH: hips at the origin) is lifted to the floor before pelvis heights are compared. Before, such a source left the target floating one leg length above the ground.
+- The tip of a BVH branch (End Site) has no rotation of its own and is no longer measured by the verification.
+- Characters more than 1.67 times apart in size are shown at the same height in the preview.
+
 ### Unreal mannequins (Manny and Quinn, UE 5.6)
 
 Six mannequin animations (`MM_Idle`, `MF_Unarmed_Jog_Fwd`, `MM_Attack_01`, `MM_Death_Front_01`, `MF_Pistol_Walk_Left`, `MM_Rifle_Jump_Start`) were exported from Unreal as FBX and read through Blender 3.6. The skeletal meshes themselves could not be exported without a visible editor, so **Quinn was a skeleton without a mesh**, written as GLB from the reference pose the engine reports for `SKM_Quinn_Simple`. The engine was also asked for the pose of every bone on every frame, for Manny and for Quinn, as a reference.
@@ -227,7 +253,7 @@ Code map: `characterizer.py` (step 2), `retarget.py` (steps 3 to 5), `verify.py`
 
 ```
 .venv\Scripts\pip install -r requirements-dev.txt
-.venv\Scripts\python -m pytest tests                  (54 tests: math, detection, pose alignment, transfer, IK, root motion, error metric, files, window)
+.venv\Scripts\python -m pytest tests                  (58 tests: math, detection, pose alignment, transfer, IK, root motion, error metric, files, window)
 .venv\Scripts\python tools\make_sample_rigs.py        (regenerates samples/)
 .venv\Scripts\python -m PyInstaller --noconfirm --windowed --name OneClickRetarget --exclude-module tkinter run.py
 ```

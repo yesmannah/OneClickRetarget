@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 import time
 import traceback
 from dataclasses import fields
@@ -778,9 +779,10 @@ class MainWindow(QMainWindow):
                 continue
             height = heights[slot] or 1.0
             ratio = height / base
-            # Same scale for both, so a taller character looks taller. Unless the sizes are so far apart that the
-            # files are clearly in different units (metres and centimetres): then each is shown at the same height.
-            scale = 1.0 / base if 1.0 / 3.0 < ratio < 3.0 else 1.0 / height
+            # Same scale for both, so a taller character looks taller. Unless the sizes are further apart than a child
+            # and an adult: then the files use different units, or one is a giant, and each is shown at the same height
+            # so that both fit in the view.
+            scale = 1.0 / base if 0.6 < ratio < 1.0 / 0.6 else 1.0 / height
             info = session.source_info if slot == 0 else session.target_info
             skeleton = character.skeleton
             pelvis = skeleton.index(info.definition.pelvis) if info.definition else -1
@@ -915,20 +917,54 @@ class MainWindow(QMainWindow):
         write_format = dialog.format_combo.currentData()
         self.settings.setValue("output_folder", folder)
 
-        progress = QProgressDialog("Retargeting...", "", 0, len(animations), self)
+        progress = QProgressDialog("Retargeting...", "", 0, 1000, self)
+        progress.setWindowTitle("Retargeting")
         progress.setCancelButton(None)
         progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, False)
         progress.setMinimumDuration(0)
+        progress.setMinimumWidth(460)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        theme.dark_title_bar(progress)
+        progress.setValue(0)
+        progress.show()
 
-        def step(done: int, total: int, name: str) -> None:
-            progress.setLabelText(f"Retargeting '{name}'..." if name else "Verifying...")
-            progress.setValue(min(done, total))
-            QApplication.processEvents()
+        # The work runs on its own thread so the window keeps drawing: writing an FBX waits for Blender for seconds.
+        state = {"done": 0, "total": 1, "text": "Retargeting...", "report": None, "error": None, "step_started": time.perf_counter()}
+
+        def step(done: int, total: int, text: str) -> None:
+            state.update(done=done, total=max(total, 1), text=text, step_started=time.perf_counter())
+
+        def work() -> None:
+            try:
+                state["report"] = session.export(animations, folder, write_format, step)
+            except Exception:
+                state["error"] = traceback.format_exc()
 
         was_playing = self.playing
         self.playing = False
+        self._building = True  # nothing may rebuild the retargeter while the worker uses it
+        started = time.perf_counter()
+        shown = 0.0
         try:
-            report = session.export(animations, folder, write_format, step)
+            worker = threading.Thread(target=work, daemon=True)
+            worker.start()
+            while worker.is_alive():
+                # A step gives no news while it runs, so the bar creeps towards the end of the step (never past it).
+                running = time.perf_counter() - state["step_started"]
+                fraction = (state["done"] + min(0.9, running / (running + 6.0))) / state["total"]
+                shown = max(shown, min(fraction, 1.0))
+                progress.setValue(int(shown * 1000))
+                progress.setLabelText(f"{state['text']}\nStep {min(state['done'] + 1, state['total'])} of {state['total']}   -   {time.perf_counter() - started:.0f} s")
+                QApplication.processEvents()
+                worker.join(0.03)
+            progress.setValue(1000)
+            if state["error"]:
+                self.write_log("ERROR: " + state["error"])
+                self.status.setText("The export failed. See the log below.")
+                return
+            report = state["report"]
             self.write_log("=" * 60)
             self.write_log(report.to_string(options.tolerance_degrees))
             if report.success:
@@ -941,6 +977,7 @@ class MainWindow(QMainWindow):
         except Exception:
             self.write_log("ERROR: " + traceback.format_exc())
         finally:
+            self._building = False
             progress.close()
             self.playing = was_playing
 

@@ -152,3 +152,78 @@ def test_character_facing_backwards_is_turned_around():
     assert any("faces backwards" in note for note in result.notes)
     assert result.definition.chain("LeftArm").start == "upperarm_l"
     assert result.definition.chain("RightLeg").start == "thigh_r"
+
+
+def _stick_figure(extra_leg_bone: bool, shoulder_stub: bool, helpers_on_shoulder: bool):
+    """A small biped built by hand: (name, parent, world position)."""
+    from oneclickretarget.skeleton import Skeleton
+
+    bones = [("hips", None, (0, 1.0, 0)), ("spine", "hips", (0, 1.2, 0)), ("chest", "spine", (0, 1.4, 0)),
+             ("neck", "chest", (0, 1.55, 0)), ("head", "neck", (0, 1.65, 0)), ("head_end", "head", (0, 1.8, 0))]
+    for side, sign in (("l", 1.0), ("r", -1.0)):
+        top = "hips"
+        if extra_leg_bone:
+            bones.append((f"buttock_{side}", "hips", (0.1 * sign, 0.98, 0)))
+            top = f"buttock_{side}"
+        bones += [(f"thigh_{side}", top, (0.1 * sign, 0.95, 0)), (f"shin_{side}", f"thigh_{side}", (0.1 * sign, 0.5, 0)),
+                  (f"foot_{side}", f"shin_{side}", (0.1 * sign, 0.08, 0)), (f"toe_{side}", f"foot_{side}", (0.1 * sign, 0.0, 0.12))]
+        if shoulder_stub:
+            bones += [(f"stub_{side}", "chest", (0.2 * sign, 1.4, 0)), (f"upper_{side}", f"stub_{side}", (0.22 * sign, 1.4, 0)),
+                      (f"lower_{side}", f"upper_{side}", (0.5 * sign, 1.4, 0))]
+            hand = f"lower_{side}"
+        else:
+            bones += [(f"collar_{side}", "chest", (0.05 * sign, 1.4, 0)), (f"upper_{side}", f"collar_{side}", (0.2 * sign, 1.4, 0)),
+                      (f"lower_{side}", f"upper_{side}", (0.5 * sign, 1.4, 0)), (f"hand_{side}", f"lower_{side}", (0.75 * sign, 1.4, 0))]
+            hand = f"hand_{side}"
+            if helpers_on_shoulder:
+                for helper in ("aim", "sleeve_a", "sleeve_b"):
+                    bones += [(f"{helper}_{side}", f"collar_{side}", (0.2 * sign, 1.38, 0)), (f"{helper}_end_{side}", f"{helper}_{side}", (0.3 * sign, 1.3, 0))]
+        for finger in ("thumb", "index", "middle"):
+            bones += [(f"{finger}1_{side}", hand, (0.8 * sign, 1.4, 0)), (f"{finger}2_{side}", f"{finger}1_{side}", (0.84 * sign, 1.4, 0))]
+    names = [name for name, _, _ in bones]
+    world = {name: np.array(position, dtype=float) for name, _, position in bones}
+    parents = [names.index(parent) if parent else -1 for _, parent, _ in bones]
+    order = sorted(range(len(bones)), key=lambda i: len(_ancestors(i, parents)))
+    remap = {old: new for new, old in enumerate(order)}
+    return Skeleton(
+        names=[names[i] for i in order],
+        parents=np.array([remap[parents[i]] if parents[i] >= 0 else -1 for i in order]),
+        ref_t=np.array([world[names[i]] - (world[names[parents[i]]] if parents[i] >= 0 else 0.0) for i in order]),
+        ref_r=np.tile([0.0, 0.0, 0.0, 1.0], (len(order), 1)),
+        ref_s=np.ones((len(order), 3)),
+    )
+
+
+def _ancestors(bone, parents):
+    found = []
+    while parents[bone] >= 0:
+        bone = parents[bone]
+        found.append(bone)
+    return found
+
+
+def test_short_bone_above_the_thigh_is_not_part_of_the_leg():
+    from oneclickretarget.characterizer import build_definition_from_hierarchy
+
+    definition, why = build_definition_from_hierarchy(_stick_figure(True, False, False))
+    assert definition is not None, why
+    assert (definition.chain("LeftLeg").start, definition.chain("LeftLeg").end) == ("thigh_l", "toe_l")
+
+
+def test_short_stub_above_a_two_bone_arm_is_the_collar_bone():
+    from oneclickretarget.characterizer import build_definition_from_hierarchy
+
+    definition, why = build_definition_from_hierarchy(_stick_figure(False, True, False))
+    assert definition is not None, why
+    assert definition.chain("LeftClavicle").start == "stub_l"
+    assert (definition.chain("LeftArm").start, definition.chain("LeftArm").end) == ("upper_l", "lower_l")
+
+
+def test_helper_chains_on_the_shoulder_do_not_end_the_arm():
+    from oneclickretarget.characterizer import build_definition_from_hierarchy
+
+    definition, why = build_definition_from_hierarchy(_stick_figure(False, False, True))
+    assert definition is not None, why
+    assert definition.chain("RightClavicle").start == "collar_r"
+    assert (definition.chain("RightArm").start, definition.chain("RightArm").end) == ("upper_r", "hand_r")
+    assert definition.chain("RightIndex") is not None

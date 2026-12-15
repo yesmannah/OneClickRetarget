@@ -244,9 +244,18 @@ def build_definition_from_hierarchy(skeleton: Skeleton) -> tuple[Definition | No
             return a_is_toe
         return hierarchy.lowest[a] < hierarchy.lowest[b]
 
+    # Not in the Unreal plugin: some skeletons (BVH files from Poser or DAZ) put a short "buttock" bone above the
+    # thigh, and some put a short stub above the upper arm. Such a bone is a fraction of the length of the next one.
+    def starts_with_stub(path: list[int]) -> bool:
+        first = float(np.linalg.norm(hierarchy.pos[path[1]] - hierarchy.pos[path[0]]))
+        second = float(np.linalg.norm(hierarchy.pos[path[2]] - hierarchy.pos[path[1]]))
+        return first < 0.25 * second
+
     first_is_left = hierarchy.x(leg_starts[0]) > hierarchy.x(leg_starts[1])
     for leg_index in range(2):
         path = hierarchy.follow(leg_starts[leg_index], lower_or_toe, lambda _bone: False)
+        if len(path) >= 4 and starts_with_stub(path):
+            path = path[1:]
         if len(path) < 3:
             return None, f"the leg starting at '{hierarchy.name(leg_starts[leg_index])}' has fewer than 3 bones"
         path = path[:4]
@@ -304,16 +313,21 @@ def build_definition_from_hierarchy(skeleton: Skeleton) -> tuple[Definition | No
         definition.add("Head", hierarchy.name(neck_path[head_at]), hierarchy.name(neck_path[head_at]))
 
     # Arms: down the longest path until the hand, the bone the fingers spread out from (or the last bone).
+    # Not in the Unreal plugin: a shoulder or an upper arm can carry several helper chains too (twist and aim bones,
+    # sleeves; VRM characters do). Fingers are all about as long as each other, while the arm itself goes on much
+    # further than the helpers next to it: a bone with one branch far deeper than the rest is not the hand yet.
+    def is_hand(bone: int) -> bool:
+        depths = sorted((int(hierarchy.depth[child]) for child in hierarchy.children[bone] if hierarchy.depth[child] >= 1), reverse=True)
+        return len(depths) >= 3 and depths[0] < depths[1] + 2
+
     for arm_start in (left_arm_start, right_arm_start):
-        path = hierarchy.follow(
-            arm_start, lambda a, b: hierarchy.depth[a] > hierarchy.depth[b], lambda bone: hierarchy.count_branches(bone, 1) >= 3
-        )
+        path = hierarchy.follow(arm_start, lambda a, b: hierarchy.depth[a] > hierarchy.depth[b], is_hand)
         if len(path) < 3:
             return None, f"the arm starting at '{hierarchy.name(arm_start)}' has fewer than 3 bones"
         side = "Left" if arm_start == left_arm_start else "Right"
 
-        # with four or more bones the first one is the collar bone
-        arm_first = 1 if len(path) >= 4 else 0
+        # with four or more bones the first one is the collar bone; with three, only when it is a short stub
+        arm_first = 1 if len(path) >= 4 or starts_with_stub(path) else 0
         if arm_first == 1:
             definition.add(side + "Clavicle", hierarchy.name(path[0]), hierarchy.name(path[0]))
         definition.add(side + "Arm", hierarchy.name(path[arm_first]), hierarchy.name(path[-1]))

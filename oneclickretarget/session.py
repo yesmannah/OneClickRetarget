@@ -158,7 +158,11 @@ class Session:
         return Animation(name or animation.name, animation.fps, result["t"], result["r"], result["s"]), float(result["largest_correction"])
 
     def export(self, animations: list[Animation], folder: str, write_format: str | None = None, progress=None) -> Report:
-        """Retargets the animations, writes one file each into folder, reads the files back and measures the error."""
+        """Retargets the animations, writes one file each into folder, reads the files back and measures the error.
+
+        progress(done, total, text) is called before every step: two per animation (retarget, write) and, with
+        verification on, one more per file read back. It may be called from a worker thread.
+        """
         report = Report()
         if self.retargeter is None and not self.build():
             report.messages = list(self.messages)
@@ -172,15 +176,20 @@ class Session:
             report.messages.append("ERROR: There are no animations to retarget.")
             return report
         write_format = write_format or default_write_format(self.target)
+        steps = len(animations) * (3 if options.verify else 2)
+
+        def tell(done: int, text: str) -> None:
+            if progress:
+                progress(done, steps, text)
 
         started = time.perf_counter()
         largest = 0.0
         written: list[tuple[Animation, Animation, str]] = []
         for index, animation in enumerate(animations):
-            if progress:
-                progress(index, len(animations), animation.name)
+            tell(2 * index, f"Retargeting '{animation.name}'...")
             result, correction = self.retarget_animation(animation, options.prefix + animation.name + options.suffix)
             largest = max(largest, correction)
+            tell(2 * index + 1, f"Writing '{result.name}.{write_format}'...")
             try:
                 path = export_animation(self.target, result, folder, write_format, options.key_all_bones, options.overwrite_existing)
             except Exception as error:
@@ -205,7 +214,8 @@ class Session:
             # measure what is really in the files, not what was meant to be written
             pairs = []
             in_memory = 0
-            for animation, result, path in written:
+            for number, (animation, result, path) in enumerate(written):
+                tell(2 * len(animations) + number, f"Checking '{os.path.basename(path)}'...")
                 try:
                     reloaded = load_character(path)
                     reloaded.skeleton.world_rot = self.target.skeleton.world_rot
@@ -216,8 +226,7 @@ class Session:
                     in_memory += 1
             report.verified_on = "measured on the files read back from disk" if in_memory == 0 else "some measured in memory"
             verify_animations(retargeter, pairs, report, options.samples_per_animation, options.tolerance_degrees)
-        if progress:
-            progress(len(animations), len(animations), "")
+        tell(steps, "Done.")
         return report
 
 
