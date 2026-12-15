@@ -15,8 +15,8 @@ from .session import Session, add_animation_file, characterize
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="oneclickretarget", description="Retarget skeletal animations from a source character to a target character.")
-    parser.add_argument("source", help="source character (.glb .gltf .bvh .fbx) with its animations")
-    parser.add_argument("target", help="target character (.glb .gltf .bvh .fbx)")
+    parser.add_argument("source", help="source character (.glb .gltf .vrm .bvh .fbx) with its animations")
+    parser.add_argument("target", help="target character (.glb .gltf .vrm .bvh .fbx)")
     parser.add_argument("-o", "--output", help="folder the retargeted animations are written to")
     parser.add_argument("--animations", nargs="*", help="names of the source animations to retarget (default: all)")
     parser.add_argument("--add", nargs="*", default=[], action="extend", help="extra animation files for the source skeleton (may be given more than once)")

@@ -341,6 +341,11 @@ class Retargeter:
         # Not in the Unreal plugin: many BVH files keep the hips at the origin in their reference pose, with the feet far
         # below the floor, while their animations stand on the floor at height zero. Pelvis movement is measured from
         # the reference pose, so such a character is first lifted until its reference pose stands on the floor too.
+        if self.options.move_twist_and_extra_bones and self.target.constraints:
+            self.note(
+                f"{len(self.target.constraints)} helper bones of the target follow other bones as its file describes "
+                "(VRM roll, aim and rotation constraints)."
+            )
         self.source_lift = self._lift_to_floor(self.source_pose_pos, "Source")
         self.target_lift = self._lift_to_floor(self.target_pose_pos, "Target")
 
@@ -585,6 +590,10 @@ class Retargeter:
                 wanted_pos[bone] = pos[:, shadowed].copy()
             out_t, out_r, out_s, pos, rot = self._solve(frames, wanted_rot, wanted_pos)
 
+        if self.options.move_twist_and_extra_bones and target.constraints:
+            self._apply_constraints(out_r, out_t, out_s)
+            pos, rot, _ = forward_kinematics(target, out_r, out_t, out_s)
+
         # keep neighbouring keys on the same side of the quaternion sphere so interpolation does not flip
         if frames > 1:
             dots = np.sum(out_r[1:] * out_r[:-1], axis=-1)
@@ -602,6 +611,40 @@ class Retargeter:
             "source_scale": source_scale,
             "largest_correction": np.float64(largest_correction),
         }
+
+    def _apply_constraints(self, out_r: np.ndarray, out_t: np.ndarray, out_s: np.ndarray) -> None:
+        """Turns the target's constrained helper bones (VRM roll, aim and rotation constraints) the way the file asks.
+
+        Not in the Unreal plugin. Follows the VRMC_node_constraint 1.0 specification; everything is in local space
+        except the aim direction. Parents come first, so a helper hanging on another helper sees it already turned.
+        """
+        target = self.target
+        frames = out_r.shape[0]
+        for constraint in sorted(target.constraints, key=lambda item: item.bone):
+            bone, source, axis = constraint.bone, constraint.source, constraint.axis
+            rest = target.ref_r[bone]
+            source_rest = target.ref_r[source]
+            source_local = out_r[:, source]
+            if constraint.kind == "rotation":
+                wanted = qmul(rest, qmul(qinv(source_rest), source_local))
+            elif constraint.kind == "roll":
+                # what the source turned, seen from this bone, with everything but the roll around the axis removed
+                in_parent = qmul(source_local, qinv(source_rest))
+                in_bone = qmul(qinv(rest), qmul(in_parent, rest))
+                swing = qbetween(axis, qrot(in_bone, axis))
+                wanted = qmul(rest, qmul(qinv(swing), in_bone))
+            else:  # aim
+                pos, rot, _ = forward_kinematics(target, out_r, out_t, out_s)
+                parent = int(target.parents[bone])
+                parent_rot = rot[:, parent] if parent >= 0 else np.broadcast_to(target.world_rot, (frames, 4))
+                pointing = qrot(qmul(parent_rot, rest), axis)
+                towards, ok = normalize(pos[:, source] - pos[:, bone])
+                turn = qbetween(pointing, towards)
+                wanted = qmul(qinv(parent_rot), qmul(turn, qmul(parent_rot, rest)))
+                wanted = np.where(np.reshape(ok, (-1, 1)), wanted, rest)
+            resting = np.broadcast_to(rest, (frames, 4))
+            weight = float(np.clip(constraint.weight, 0.0, 1.0))
+            out_r[:, bone] = qnormalize(wanted) if weight >= 1.0 else qslerp(resting, qnormalize(wanted), np.full(frames, weight))
 
     def _solve(self, frames: int, wanted_rot: dict[int, np.ndarray], wanted_pos: dict[int, np.ndarray]):
         """Walks down the target skeleton and turns the wanted world transforms into local ones.

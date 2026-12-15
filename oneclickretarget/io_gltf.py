@@ -16,7 +16,7 @@ import struct
 import numpy as np
 
 from .mathutil import decompose_matrix, qnormalize, qslerp
-from .skeleton import Animation, Character, Mesh, Skeleton
+from .skeleton import Animation, Character, Constraint, Mesh, Skeleton
 
 _COMPONENT = {5120: np.int8, 5121: np.uint8, 5122: np.int16, 5123: np.uint16, 5125: np.uint32, 5126: np.float32}
 _WIDTH = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT2": 4, "MAT3": 9, "MAT4": 16}
@@ -186,6 +186,8 @@ def load_gltf(path: str) -> Character:
         ref_s=np.array([item[2] for item in trs]),
     )
 
+    skeleton.constraints = _read_constraints(nodes, bone_nodes, bone_of_node)
+
     character = Character(
         name=os.path.splitext(os.path.basename(path))[0],
         path=path,
@@ -199,6 +201,30 @@ def load_gltf(path: str) -> Character:
     except Exception as error:  # a mesh that cannot be shown must not stop the retarget
         character.notes.append(f"The mesh could not be read for display ({error}). The skeleton is shown instead.")
     return character
+
+
+_AXES = {
+    "X": (1.0, 0.0, 0.0), "Y": (0.0, 1.0, 0.0), "Z": (0.0, 0.0, 1.0),
+    "PositiveX": (1.0, 0.0, 0.0), "PositiveY": (0.0, 1.0, 0.0), "PositiveZ": (0.0, 0.0, 1.0),
+    "NegativeX": (-1.0, 0.0, 0.0), "NegativeY": (0.0, -1.0, 0.0), "NegativeZ": (0.0, 0.0, -1.0),
+}  # fmt: skip
+
+
+def _read_constraints(nodes: list[dict], bone_nodes: list[int], bone_of_node: dict[int, int]) -> list[Constraint]:
+    """VRM characters (extension VRMC_node_constraint) say which helper bones follow which other bones."""
+    constraints = []
+    for bone, node_id in enumerate(bone_nodes):
+        described = nodes[node_id].get("extensions", {}).get("VRMC_node_constraint", {}).get("constraint", {})
+        for kind in ("roll", "aim", "rotation"):
+            entry = described.get(kind)
+            if not isinstance(entry, dict):
+                continue
+            source = bone_of_node.get(entry.get("source", -1), -1)
+            axis = _AXES.get(entry.get("rollAxis") if kind == "roll" else entry.get("aimAxis"), (1.0, 0.0, 0.0))
+            if source >= 0 and source != bone:
+                constraints.append(Constraint(kind, bone, source, np.array(axis), float(entry.get("weight", 1.0))))
+            break
+    return constraints
 
 
 def _read_animations(doc: dict, buffers: list[bytes], skeleton: Skeleton, bone_of_node: dict[int, int]) -> list[Animation]:

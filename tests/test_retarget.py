@@ -265,3 +265,52 @@ def test_twist_bones_follow_the_source_bone_of_the_same_name(enabled):
     else:
         assert np.allclose(qangle(out["r"][:, twist], session.target.skeleton.ref_r[twist]), 0.0, atol=1e-4)
         assert turned.max() > 59.0
+
+
+def test_constrained_helper_bones_follow_their_source_bone():
+    """VRM style helpers: an aim bone points at its source, a roll bone copies only the twist around its axis."""
+    from oneclickretarget.mathutil import qfrom_axis_angle, qmul, qrot
+    from oneclickretarget.retarget import Retargeter
+    from oneclickretarget.skeleton import Constraint, Skeleton, forward_kinematics
+
+    tilt = qfrom_axis_angle([0.0, 0.0, 1.0], 20.0)  # a reference pose that is not the identity
+    skeleton = Skeleton(
+        names=["shoulder", "upper", "lower", "aim", "roll", "copy"],
+        parents=np.array([-1, 0, 1, 0, 1, 0]),
+        ref_t=np.array([[0, 1, 0], [0.1, 0, 0], [0.3, 0, 0], [0.1, 0, 0], [0.15, 0, 0], [0, 0.1, 0]], dtype=float),
+        ref_r=np.array([[0, 0, 0, 1], tilt, [0, 0, 0, 1], [0, 0, 0, 1], [0, 0, 0, 1], tilt], dtype=float),
+        ref_s=np.ones((6, 3)),
+    )
+    skeleton.constraints = [
+        Constraint("aim", 3, 2, np.array([1.0, 0.0, 0.0])),
+        Constraint("roll", 4, 2, np.array([1.0, 0.0, 0.0])),
+        Constraint("rotation", 5, 1, np.array([1.0, 0.0, 0.0]), 0.5),
+    ]
+    retargeter = object.__new__(Retargeter)
+    retargeter.target = skeleton
+
+    frames = 3
+    out_r = np.broadcast_to(skeleton.ref_r, (frames, 6, 4)).copy()
+    out_t = np.broadcast_to(skeleton.ref_t, (frames, 6, 3)).copy()
+    out_s = np.ones((frames, 6, 3))
+    swing = qfrom_axis_angle([0.0, 0.0, 1.0], -70.0)
+    twist = qfrom_axis_angle([1.0, 0.0, 0.0], 40.0)
+    out_r[1:, 1] = qmul(tilt, swing)  # the upper arm comes down
+    out_r[2, 2] = qmul(qfrom_axis_angle([0.0, 1.0, 0.0], 30.0), twist)  # the lower arm bends and twists
+    retargeter._apply_constraints(out_r, out_t, out_s)
+    pos, rot, _ = forward_kinematics(skeleton, out_r, out_t, out_s)
+
+    # aim: the helper's X axis points from the helper to the lower arm on every frame
+    pointing = qrot(rot[:, 3], np.array([1.0, 0.0, 0.0]))
+    towards = pos[:, 2] - pos[:, 3]
+    towards /= np.linalg.norm(towards, axis=1, keepdims=True)
+    assert np.allclose(pointing, towards, atol=1e-6)
+    assert not np.allclose(out_r[1, 3], skeleton.ref_r[3])
+
+    # roll: nothing while the source only rests, and only the turn around X once it bends and twists
+    assert np.allclose(np.abs(out_r[:2, 4] @ skeleton.ref_r[4]), 1.0)
+    assert np.allclose(qrot(out_r[2, 4], np.array([1.0, 0.0, 0.0])), [1.0, 0.0, 0.0], atol=1e-6)
+    assert qangle(out_r[2, 4], skeleton.ref_r[4]) > 20.0
+
+    # rotation with weight 0.5: half of what the source turned
+    assert abs(qangle(out_r[1, 5], skeleton.ref_r[5]) - 35.0) < 1e-4

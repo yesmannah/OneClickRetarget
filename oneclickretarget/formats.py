@@ -13,9 +13,9 @@ from .io_gltf import export_gltf, load_gltf
 from .mathutil import qfrom_axis_angle, qmul, qrot, qto_matrix
 from .skeleton import Animation, Character, forward_kinematics
 
-READ_EXTENSIONS = (".glb", ".gltf", ".bvh", ".fbx")
+READ_EXTENSIONS = (".glb", ".gltf", ".vrm", ".bvh", ".fbx")
 WRITE_FORMATS = ("glb", "bvh", "fbx")
-FILE_FILTER = "Characters and animations (*.glb *.gltf *.bvh *.fbx);;All files (*)"
+FILE_FILTER = "Characters and animations (*.glb *.gltf *.vrm *.bvh *.fbx);;All files (*)"
 
 
 class FormatError(Exception):
@@ -24,7 +24,7 @@ class FormatError(Exception):
 
 def load_character(path: str) -> Character:
     extension = os.path.splitext(path)[1].lower()
-    if extension in (".glb", ".gltf"):
+    if extension in (".glb", ".gltf", ".vrm"):  # a VRM file is a GLB file with extra data
         character = load_gltf(path)
     elif extension == ".bvh":
         character = load_bvh(path)
@@ -38,7 +38,7 @@ def load_character(path: str) -> Character:
             character.animations[0].name = character.name
         character.notes.append("FBX file: read through Blender (converted to glTF first).")
     else:
-        raise FormatError(f"'{extension}' files are not supported. Use .glb, .gltf, .bvh or .fbx.")
+        raise FormatError(f"'{extension}' files are not supported. Use .glb, .gltf, .vrm, .bvh or .fbx.")
     _fix_up_axis(character)
     return character
 

@@ -145,7 +145,7 @@ Fourteen free sample files with different bone structures were downloaded (three
 | `Xbot.glb`, `Soldier.glb`, `Michelle.glb`, `Samba Dancing.fbx` | Mixamo (Soldier faces backwards in its file) | source and target, fine |
 | `HVGirl.glb` | Mixamo with three fingers, reference pose with arms down and curled fingers | fine |
 | `readyplayer.me.glb` | Ready Player Me, reference pose with arms down | fine as a target (it has no animation) |
-| `VRM1_Constraint_Twist_Sample.vrm` (renamed `.glb`) | VRM / VRoid, 167 bones with aim, roll and cloth helper chains | fine as a target; its roll and cloth bones stay in their reference pose |
+| `VRM1_Constraint_Twist_Sample.vrm` (renamed `.glb`) | VRM / VRoid, 167 bones with aim, roll and cloth helper chains | fine as a target; roll and aim helper bones follow their constraints, hair and cloth (spring bones) stay rigid |
 | `CesiumMan.glb`, `RiggedFigure.glb` | 21 bones, no fingers, no collar bones | fine |
 | `pirouette.bvh` | Poser style BVH: hips at the origin, a "buttock" bone above each thigh | fine |
 | `RobotExpressive.glb` | cartoon robot: stub shoulders, forearm and hand in one bone, feet on separate IK bones outside the legs | arms, spine and head follow; **the feet do not** (they are not part of the leg hierarchy) |
@@ -159,6 +159,7 @@ What these files changed in the program, all beyond what the Unreal plugin does:
 - A hand is the bone several chains *of similar length* spread from. A shoulder carrying helper chains next to the arm (VRM) is no longer taken for the hand.
 - A short stub above the thigh (BVH "buttock") or above a two-bone arm is kept out of the leg / treated as the collar bone.
 - A reference pose that does not stand on the floor (BVH: hips at the origin) is lifted to the floor before pelvis heights are compared. Before, such a source left the target floating one leg length above the ground.
+- VRM files (`.vrm`, read like GLB) describe helper bones that follow other bones: sleeves that aim along the arm, twist bones that take half of the wrist's roll (`VRMC_node_constraint`). These constraints are applied after retargeting and baked into the exported keys, with **Move Twist And Extra Bones** on. Spring bones (hair, skirts) are physics and are not simulated: they stay rigid on their parent.
 - The tip of a BVH branch (End Site) has no rotation of its own and is no longer measured by the verification.
 - Characters more than 1.67 times apart in size are shown at the same height in the preview.
 
@@ -253,7 +254,7 @@ Code map: `characterizer.py` (step 2), `retarget.py` (steps 3 to 5), `verify.py`
 
 ```
 .venv\Scripts\pip install -r requirements-dev.txt
-.venv\Scripts\python -m pytest tests                  (58 tests: math, detection, pose alignment, transfer, IK, root motion, error metric, files, window)
+.venv\Scripts\python -m pytest tests                  (59 tests: math, detection, pose alignment, transfer, IK, root motion, error metric, files, window)
 .venv\Scripts\python tools\make_sample_rigs.py        (regenerates samples/)
 .venv\Scripts\python -m PyInstaller --noconfirm --windowed --name OneClickRetarget --exclude-module tkinter run.py
 ```

@@ -18,6 +18,17 @@ from .mathutil import IDENTITY_QUAT, qmul, qrot, qto_matrix
 
 
 @dataclass
+class Constraint:
+    """A helper bone that is driven by another bone of the same skeleton (VRM "node constraint")."""
+
+    kind: str  # 'roll', 'aim' or 'rotation'
+    bone: int
+    source: int
+    axis: np.ndarray  # the roll or aim axis in the bone's own space; unused for 'rotation'
+    weight: float = 1.0
+
+
+@dataclass
 class Skeleton:
     names: list[str]
     parents: np.ndarray  # [B] int, -1 for a root
@@ -27,6 +38,8 @@ class Skeleton:
     world_rot: np.ndarray = field(default_factory=lambda: IDENTITY_QUAT.copy())
     # bones that only mark the tip of their parent (BVH "End Site")
     end_sites: set[int] = field(default_factory=set)
+    # helper bones the file says follow other bones (twist, aim); applied after retargeting
+    constraints: list[Constraint] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.parents = np.asarray(self.parents, dtype=np.int64)

@@ -323,7 +323,7 @@ class MainWindow(QMainWindow):
             row.setSpacing(4)
             edit = QLineEdit()
             edit.setReadOnly(True)
-            edit.setPlaceholderText("glb / gltf / bvh / fbx, or drop a file on the window")
+            edit.setPlaceholderText("glb / gltf / vrm / bvh / fbx, or drop a file on the window")
             button = QPushButton("...")
             button.setObjectName("small")
             button.setFixedWidth(34)
