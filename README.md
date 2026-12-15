@@ -1,5 +1,9 @@
 # One Click Retarget Standalone
 
+> **Download the program (Windows):** [OneClickRetarget-0.1.0-win64.zip](https://github.com/yesmannah/OneClickRetargetStandalone/releases/latest/download/OneClickRetarget-0.1.0-win64.zip) (286 MB), from the [Releases](https://github.com/yesmannah/OneClickRetargetStandalone/releases/latest) page. Unpack it and start `OneClickRetarget.exe`.
+>
+> The green **Code > Download ZIP** button gives you the source code only: there is no `.exe` in it.
+
 A desktop program that retargets skeletal animations from one character to another without any manual rig setup, and without a game engine. Pick a source character and a target character: the program finds the body parts of both, puts the target into the source's pose, plays the source's animations on the target live, exports them, and measures how closely the result follows the source.
 
 It is a from-scratch port of the Unreal Engine plugin [One Click Retarget](https://github.com/yesmannah/OneClickRetarget-UE5.6). The plugin drives Unreal's IK Retargeter; this program does the math itself, so it needs neither Unreal nor any other engine.
