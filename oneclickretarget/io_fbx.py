@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
 _IMPORT_SCRIPT = r"""
@@ -95,11 +96,35 @@ class FbxError(Exception):
     pass
 
 
+BUNDLED_FOLDER = "fbx_converter"
+
+
+def bundled_blender() -> str | None:
+    """The converter that ships in the program's own folder (see tools/bundle_converter.py), or None."""
+    if os.environ.get("OCR_NO_BUNDLED_CONVERTER"):
+        return None
+    if getattr(sys, "frozen", False):
+        base = os.path.dirname(os.path.abspath(sys.executable))
+    else:
+        base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for name in ("blender.exe", "blender"):
+        path = os.path.join(base, BUNDLED_FOLDER, name)
+        if os.path.isfile(path):
+            return path
+    return None
+
+
 def find_blender() -> str | None:
-    """Path of a Blender executable, or None. Set the environment variable OCR_BLENDER to force one."""
+    """Path of a Blender executable, or None. Set the environment variable OCR_BLENDER to force one.
+
+    The copy in the program's own folder comes first: it is the version the program was tested with.
+    """
     forced = os.environ.get("OCR_BLENDER")
     if forced and os.path.isfile(forced):
         return forced
+    bundled = bundled_blender()
+    if bundled:
+        return bundled
     found = shutil.which("blender")
     if found:
         return found
