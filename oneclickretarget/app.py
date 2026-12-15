@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import sys
+import queue
 import threading
 import time
 import traceback
@@ -46,7 +47,7 @@ from . import __version__, theme
 from .characterizer import MANUAL_BONE_LABELS, ManualBones, manual_bones_from_definition
 from .formats import FILE_FILTER, READ_EXTENSIONS, WRITE_FORMATS, default_write_format, load_character
 from .io_fbx import find_blender
-from .session import Session, add_animation_file, rest_height
+from .session import Session, add_animation_file, read_animation_file, rest_height, sibling_files
 from .skeleton import Animation, Character, forward_kinematics
 from .viewport import Viewport, configure_surface_format
 
@@ -344,6 +345,14 @@ class MainWindow(QMainWindow):
                 f"{role} Character", row,
                 "The character the animations come from." if slot == 0 else "The character the animations are retargeted to.", stretch=True,
             )
+        self.folder_box = QCheckBox()
+        self.folder_box.setChecked(True)
+        self.folder_box.toggled.connect(lambda checked: self.scan_source_folder() if checked else self.stop_folder_scan())
+        characters.add_row(
+            "Animations From Folder", self.folder_box,
+            "On: the other files in the source's folder that have the same bones are read in the background and their animations are "
+            "added to the list below. Off: only the animations inside the source file are listed (use Add Files... for more).",
+        )
         details_layout.addWidget(characters)
 
         # Source Transform / Target Transform / Stay in Place: preview only
@@ -383,6 +392,10 @@ class MainWindow(QMainWindow):
         )
         self.stay_box = QCheckBox()
         self.stay_box.setChecked(True)
+        self._scan_id = 0
+        self._scan: dict | None = None
+        self._scan_results: queue.Queue = queue.Queue()
+        self._status_before_scan = ""
         self.stay_box.toggled.connect(self.view_changed)
         preview.add_row("Stay in Place", self.stay_box, "Keep animations that walk away in view by holding the character in its spot. Does not affect the saved animations.")
         details_layout.addWidget(preview)
@@ -625,6 +638,86 @@ class MainWindow(QMainWindow):
             QApplication.restoreOverrideCursor()
         self.set_character(slot, character)
         self.rebuild()
+        if slot == 0:
+            self.scan_source_folder()
+
+    # ------------------------------------------- animations in the source's folder
+
+    def scan_source_folder(self) -> None:
+        """Looks for more animations of the source: other files in its folder that have the same bones.
+
+        Reading a file can take seconds (FBX goes through Blender), so it happens on a worker thread; tick() puts what
+        it finds into the list. Loading another source abandons a scan that is still running.
+        """
+        self._scan_id += 1
+        source = self.session.source
+        if source is None or not source.path or not self.folder_box.isChecked():
+            return
+        target = self.session.target
+        paths = sibling_files(source.path, READ_EXTENSIONS, (target.path,) if target and target.path else ())
+        if not paths:
+            return
+        scan_id = self._scan_id
+        self._scan = {"id": scan_id, "total": len(paths), "done": 0, "added": 0, "skipped": [], "folder": os.path.dirname(source.path)}
+        taken = {animation.name for animation in source.animations}
+
+        def work() -> None:
+            for path in paths:
+                if scan_id != self._scan_id:
+                    return
+                try:
+                    found, notes = read_animation_file(source, path, taken, same_skeleton_only=True)
+                except Exception as error:
+                    found, notes = [], [f"'{os.path.basename(path)}' could not be read ({error})."]
+                taken.update(animation.name for animation in found)
+                self._scan_results.put((scan_id, source, found, [] if found else notes))
+
+        threading.Thread(target=work, daemon=True).start()
+        self._status_before_scan = self.status.text()
+        self.status.setText(f"Looking for more animations of '{source.name}' in its folder: 0 of {len(paths)} files...")
+
+    def stop_folder_scan(self) -> None:
+        """Abandons a running scan. Animations that are already in the list stay."""
+        self._scan_id += 1
+        if self._scan is not None:
+            self._scan = None
+            self.status.setText(self._status_before_scan)
+
+    def collect_scanned_animations(self) -> None:
+        """Called from tick(): takes over what the folder scan has read so far."""
+        changed = False
+        while True:
+            try:
+                scan_id, source, found, notes = self._scan_results.get_nowait()
+            except queue.Empty:
+                break
+            scan = self._scan
+            if scan is None or scan_id != scan["id"] or source is not self.session.source:
+                continue
+            scan["done"] += 1
+            scan["skipped"] += notes
+            for animation in found:
+                source.animations.append(animation)
+                self.animation_list.addItem(animation.name)
+                length = animation.num_frames / animation.fps if animation.fps > 0 else 0.0
+                self.animation_list.item(self.animation_list.count() - 1).setToolTip(f"{animation.num_frames} frames, {animation.fps:g} fps, {length:.2f} s")
+                scan["added"] += 1
+                changed = True
+            if scan["done"] < scan["total"]:
+                self.status.setText(f"Looking for more animations of '{source.name}' in its folder: {scan['done']} of {scan['total']} files...")
+            else:
+                self.write_log(
+                    f"Folder '{scan['folder']}': {scan['added']} more animations with the same bones were added to the list"
+                    + (f", {len(scan['skipped'])} files were left out:" if scan["skipped"] else ".")
+                )
+                for note in scan["skipped"][:20]:
+                    self.write_log("   " + note)
+                if len(scan["skipped"]) > 20:
+                    self.write_log(f"   ... and {len(scan['skipped']) - 20} more.")
+                self._scan = None
+                self.status.setText(self._status_before_scan)
+        if changed:
+            self.filter_animations()
 
     def set_character(self, slot: int, character: Character | None) -> None:
         if slot == 0:
@@ -870,6 +963,7 @@ class MainWindow(QMainWindow):
         elapsed = now - self._last_tick
         self._last_tick = now
         self.gizmo.refresh()
+        self.collect_scanned_animations()
         if not self.playing or self.current is None or self.current.num_frames < 2 or self.slider.isSliderDown():
             return
         length = self.current.num_frames / self.current.fps

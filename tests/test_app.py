@@ -21,6 +21,7 @@ def window(tmp_path_factory):
     from PySide6.QtCore import QSettings
 
     window.settings = QSettings(str(tmp_path_factory.mktemp("settings") / "settings.ini"), QSettings.Format.IniFormat)
+    window.folder_box.setChecked(False)  # the samples folder holds other files; one test turns this on for its own folder
     window.load(0, sample("alpha.glb"))
     window.load(1, sample("beta.glb"))
     yield window
@@ -131,3 +132,45 @@ def test_preview_transform_and_ik_option(window):
 def test_save_target_transform_is_off_by_default(window):
     assert not window.save_transform_box.isChecked()
     assert not window.session.options.apply_target_transform
+
+
+def test_animations_from_the_source_folder(window, tmp_path):
+    """Other files next to the source that have the same bones are read in the background and listed."""
+    import shutil
+    import time
+
+    from oneclickretarget.formats import export_animation, load_character
+
+    alpha = load_character(sample("alpha.glb"))
+    walk, wave = alpha.animations[0], alpha.animations[1]
+    folder = tmp_path / "takes"
+    folder.mkdir()
+    export_animation(alpha, walk, str(folder), "glb")  # Walk.glb: the source
+    wave.name = "take_002"
+    export_animation(alpha, wave, str(folder), "glb")  # same bones
+    wave.name = "take_003"
+    export_animation(alpha, wave, str(folder), "bvh")  # same bones, another format
+    shutil.copy(sample("beta.glb"), folder / "other_character.glb")  # other bones: left out
+    (folder / "notes.txt").write_text("not a character")
+
+    window.folder_box.setChecked(True)
+    try:
+        window.load(0, str(folder / "Walk.glb"))
+        assert window.animation_list.count() == 1 and window.current is None
+        deadline = time.time() + 30.0
+        while window._scan is not None and time.time() < deadline:
+            QtWidgets.QApplication.processEvents()
+            window.collect_scanned_animations()
+            time.sleep(0.02)
+        assert window._scan is None
+        names = [window.animation_list.item(row).text() for row in range(window.animation_list.count())]
+        assert names == ["Walk", "take_002", "take_003"]
+        assert [animation.name for animation in window.session.source.animations] == names
+        text = window.log.toPlainText()
+        assert "2 more animations with the same bones" in text and "other_character.glb'" in text
+        # the added animations play and can be retargeted like the ones inside the file
+        window.animation_list.setCurrentRow(2)
+        assert window.current.name == "take_003" and window.cache["target"][0].shape[0] == window.current.num_frames
+    finally:
+        window.folder_box.setChecked(False)
+        window.load(0, sample("alpha.glb"))

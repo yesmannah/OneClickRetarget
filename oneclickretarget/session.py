@@ -79,15 +79,31 @@ def describe(character: Character, role: str, result: Characterization) -> str:
     return f"{role} '{character.name}': {result.how}, {len(definition.chains)} chains, pelvis '{definition.pelvis}'."
 
 
-def add_animation_file(character: Character, path: str) -> list[str]:
-    """Adds the animations of another file to a character, matched by bone name. Returns notes for the log."""
+def read_animation_file(character: Character, path: str, taken_names: set[str], same_skeleton_only: bool = False) -> tuple[list[Animation], list[str]]:
+    """The animations of another file, moved onto the character's skeleton by bone name. The character is not changed.
+
+    same_skeleton_only is for files nobody picked by hand (the other files in the source's folder): they are taken only
+    if nearly all bones of both skeletons have a partner, and only if they really move.
+    Returns the animations and notes for the log.
+    """
     other = load_character(path)
-    notes = []
+    notes: list[str] = []
+    found: list[Animation] = []
     if not other.animations:
-        return [f"'{os.path.basename(path)}' contains no animation."]
-    existing = {animation.name for animation in character.animations}
+        return found, [f"'{os.path.basename(path)}' contains no animation."]
+    existing = set(taken_names)
     for animation in other.animations:
         remapped, matched = remap_animation(animation, other.skeleton, character.skeleton)
+        if same_skeleton_only:
+            if animation.num_frames < 2:
+                notes.append(f"'{os.path.basename(path)}' holds a single pose, not an animation.")
+                continue
+            # the tips of BVH branches ("End Site") are not bones other formats have
+            real = max(skeleton.num_bones - len(skeleton.end_sites) for skeleton in (character.skeleton, other.skeleton))
+            shared = sum(1 for bone, name in enumerate(character.skeleton.names) if bone not in character.skeleton.end_sites and other.skeleton.index(name) >= 0)
+            if shared < 0.9 * real:
+                notes.append(f"'{os.path.basename(path)}' has other bones ({shared} of {real} match).")
+                continue
         if matched < max(3, character.skeleton.num_bones // 4):
             notes.append(
                 f"'{animation.name}' from '{os.path.basename(path)}' was skipped: only {matched} of its bones have the same name as a bone of '{character.name}'."
@@ -101,9 +117,31 @@ def add_animation_file(character: Character, path: str) -> list[str]:
             counter += 1
         existing.add(name)
         remapped.name = name
-        character.animations.append(remapped)
+        found.append(remapped)
         notes.append(f"Added animation '{name}' ({matched} bones matched by name).")
+    return found, notes
+
+
+def add_animation_file(character: Character, path: str) -> list[str]:
+    """Adds the animations of another file to a character, matched by bone name. Returns notes for the log."""
+    found, notes = read_animation_file(character, path, {animation.name for animation in character.animations})
+    character.animations += found
     return notes
+
+
+def sibling_files(path: str, extensions: tuple[str, ...], skip: tuple[str, ...] = ()) -> list[str]:
+    """The other readable files in the folder of path, sorted by name."""
+    folder = os.path.dirname(os.path.abspath(path))
+    skipped = {os.path.normcase(os.path.abspath(item)) for item in (path, *skip) if item}
+    try:
+        names = sorted(os.listdir(folder), key=str.lower)
+    except OSError:
+        return []
+    return [
+        os.path.join(folder, name)
+        for name in names
+        if name.lower().endswith(extensions) and os.path.isfile(os.path.join(folder, name)) and os.path.normcase(os.path.join(folder, name)) not in skipped
+    ]
 
 
 class Session:
