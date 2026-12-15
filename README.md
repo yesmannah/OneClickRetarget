@@ -1,6 +1,9 @@
 # One Click Retarget
 
-> **Download the program (Windows):** [OneClickRetarget-1.0.0-win64.zip](https://github.com/yesmannah/OneClickRetarget/releases/latest/download/OneClickRetarget-1.0.0-win64.zip) (286 MB), from the [Releases](https://github.com/yesmannah/OneClickRetarget/releases/latest) page. Unpack it and start `OneClickRetarget.exe`.
+> **Download the program (Windows)** from the [Releases](https://github.com/yesmannah/OneClickRetarget/releases/latest) page, one of the two:
+>
+> - [OneClickRetarget-1.0.0-Setup.exe](https://github.com/yesmannah/OneClickRetarget/releases/latest/download/OneClickRetarget-1.0.0-Setup.exe): installs the program for your Windows account (no administrator rights needed), with a Start menu and a desktop shortcut; remove it again from "Installed apps".
+> - [OneClickRetarget-1.0.0-win64.zip](https://github.com/yesmannah/OneClickRetarget/releases/latest/download/OneClickRetarget-1.0.0-win64.zip): no installation. Unpack the whole folder and start `OneClickRetarget.exe`.
 >
 > The green **Code > Download ZIP** button gives you the source code only: there is no `.exe` in it.
 
@@ -14,7 +17,7 @@ Every option of the plugin that makes sense outside Unreal is here under the sam
 
 ## Running it
 
-**Packaged program (Windows):** download `OneClickRetarget-<version>-win64.zip` from the [Releases](../../releases) page, unpack it into a folder of its own (Windows: right click, *Extract All*) and start `OneClickRetarget.exe`, which is at the top of that folder. Keep the folders `_internal` and `fbx_converter` next to it. Nothing has to be installed, FBX support included. Windows may ask for confirmation on the first start, because the program is not code-signed. (The zip is produced by the build step below; it is not stored in the repository.)
+**Packaged program (Windows):** download `OneClickRetarget-<version>-Setup.exe` or `OneClickRetarget-<version>-win64.zip` from the [Releases](../../releases) page. The setup file installs the program for your Windows account with shortcuts and an uninstaller; the zip is unpacked into a folder of its own (Windows: right click, *Extract All*) and started with `OneClickRetarget.exe` at the top of that folder, next to the folders `_internal` and `fbx_converter`. Both carry everything the program needs, FBX support included (about 770 MB on disk). The files are not code-signed, so Windows SmartScreen asks once before running them: choose *More info*, then *Run anyway*. Requirements: Windows 10/11 64-bit, a graphics card with OpenGL 3.3 or later. (Both files are produced by the build step below; they are not stored in the repository.)
 
 **From source (Windows, macOS, Linux):** Python 3.10 or newer.
 
@@ -271,7 +274,7 @@ Code map: `characterizer.py` (step 2), `retarget.py` (steps 3 to 5), `verify.py`
 .venv\Scripts\python tools\make_release.py
 ```
 
-The last three lines build `dist/OneClickRetarget/OneClickRetarget.exe`, copy the FBX converter next to it and pack everything into `dist/OneClickRetarget-<version>-win64.zip`, the file a release offers for download. Unpacked anywhere, it runs without installing anything.
+The last three lines build `dist/OneClickRetarget/OneClickRetarget.exe`, copy the FBX converter next to it and pack everything into `dist/OneClickRetarget-<version>-win64.zip` and `dist/OneClickRetarget-<version>-Setup.exe`, the two files a release offers for download. The setup program is `tools/installer.cs`, compiled with the C# compiler that is part of Windows.
 
 ## License
 
