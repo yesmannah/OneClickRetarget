@@ -663,15 +663,20 @@ class MainWindow(QMainWindow):
         self.filter_animations()
         self.current = None
         self.cache = None
-        if source and source.animations:
-            row = next((i for i, animation in enumerate(source.animations) if animation.name == keep), 0)
+        # A freshly loaded character stands in its reference pose; an animation plays once it is clicked in the list.
+        row = next((i for i, animation in enumerate(source.animations) if animation.name == keep), -1) if source and keep else -1
+        if row >= 0:
             self.animation_list.setCurrentRow(row)
+        else:
+            self.animation_list.setCurrentRow(-1)
+            self.animation_label.setText("")
+            self.play_time = 0.0
         self.update_export_button()
 
     def update_animations_heading(self) -> None:
         source = self.session.source
         name = source.name if source else "the source"
-        self.animations_heading.setText(f"Animations of {name}   (click to preview, select the ones to retarget)")
+        self.animations_heading.setText(f"Animations of {name}   (click one to play it, select the ones to retarget)")
 
     def filter_animations(self) -> None:
         """The search box: animations whose name does not contain the text are hidden (and not retargeted)."""
@@ -995,6 +1000,8 @@ def run(paths: list[str] | None = None, screenshot: str | None = None) -> int:
         # used for testing: show a pose from the middle of the first animation, save the window as an image and quit
         def grab() -> None:
             window.playing = False
+            if window.current is None and window.animation_list.count() > 0 and not os.environ.get("OCR_SCREENSHOT_REST"):
+                window.animation_list.setCurrentRow(0)
             if window.current is not None:
                 window.scrub(window.current.num_frames // 3)
             app.processEvents()

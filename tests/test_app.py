@@ -31,6 +31,11 @@ def window(tmp_path_factory):
 def test_loads_and_lists_only_source_animations(window):
     assert window.session.retargeter is not None
     assert window.animation_list.count() == 4
+    # nothing plays after loading: both characters stand in their reference pose until an animation is clicked
+    assert window.current is None and window.animation_list.currentRow() == -1
+    assert window.cache["source"][0].shape[0] == 1 and window.cache["target"][0].shape[0] == 1
+    assert window.export_button.text() == "Retarget 0 Animations..."
+    window.animation_list.setCurrentRow(0)
     assert window.current.name == "Walk"
     assert window.cache["target"][0].shape[0] == 41  # the target follows every frame
     assert window.export_button.text() == "Retarget 1 Animation..."
