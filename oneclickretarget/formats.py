@@ -36,7 +36,7 @@ def load_character(path: str) -> Character:
         if len(character.animations) == 1:
             # an FBX take is usually called something like "Armature|Take 001|BaseLayer": the file name says more
             character.animations[0].name = character.name
-        character.notes.append("FBX file: read through Blender (converted to glTF first).")
+        character.notes.append("FBX file: converted to glTF first.")
     else:
         raise FormatError(f"'{extension}' files are not supported. Use .glb, .gltf, .vrm, .bvh or .fbx.")
     _fix_up_axis(character)

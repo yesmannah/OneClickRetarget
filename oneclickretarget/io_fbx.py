@@ -122,9 +122,8 @@ def _run_blender(script: str, arguments: list[str]) -> None:
     blender = find_blender()
     if not blender:
         raise FbxError(
-            "FBX files are converted with Blender, and Blender was not found on this computer. "
-            "Install Blender (free, blender.org) or set the environment variable OCR_BLENDER to blender.exe, "
-            "or use glTF / GLB / BVH files instead."
+            "FBX files need the FBX converter, and it was not found on this computer. "
+            "The README says how to set it up; glTF / GLB / BVH files work without it."
         )
     with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as handle:
         handle.write(script)
@@ -143,7 +142,7 @@ def _run_blender(script: str, arguments: list[str]) -> None:
         os.unlink(script_path)
     if result.returncode != 0:
         tail = "\n".join((result.stdout + "\n" + result.stderr).strip().splitlines()[-12:])
-        raise FbxError(f"Blender could not convert the file:\n{tail}")
+        raise FbxError(f"The FBX converter could not convert the file:\n{tail}")
 
 
 def _cache_dir() -> str:
@@ -172,7 +171,7 @@ def fbx_to_glb(path: str) -> str:
     if not os.path.isfile(destination):
         _run_blender(_IMPORT_SCRIPT, [os.path.abspath(path), destination])
         if not os.path.isfile(destination):
-            raise FbxError("Blender ran but did not produce a file.")
+            raise FbxError("The FBX converter ran but did not produce a file.")
     return destination
 
 
@@ -180,4 +179,4 @@ def glb_to_fbx(glb_path: str, fbx_path: str, fps: float) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(fbx_path)) or ".", exist_ok=True)
     _run_blender(_EXPORT_SCRIPT, [os.path.abspath(glb_path), os.path.abspath(fbx_path), repr(float(fps))])
     if not os.path.isfile(fbx_path):
-        raise FbxError("Blender ran but did not produce a file.")
+        raise FbxError("The FBX converter ran but did not produce a file.")

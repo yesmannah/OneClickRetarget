@@ -183,3 +183,19 @@ def test_animations_from_the_source_folder(window, tmp_path):
     finally:
         window.folder_box.setChecked(False)
         window.load(0, sample("alpha.glb"))
+
+
+def test_reference_pose_button_and_defaults(window):
+    """Reference Pose stops the animation without touching the selection; Stay in Place starts off."""
+    assert not window.stay_box.isChecked()
+    window.animation_list.setCurrentRow(1)
+    assert window.current is not None and len(window.selected_animations()) == 1
+    window.pose_button.click()
+    assert window.current is None and window.animation_list.currentRow() == -1
+    assert window.cache["target"][0].shape[0] == 1 and window.animation_label.text() == ""
+    assert len(window.selected_animations()) == 1
+    window.animation_list.setCurrentRow(1)  # the same animation plays again
+    assert window.current is window.session.source.animations[1]
+    # the word for the converter behind FBX files is not shown anywhere in the window
+    texts = [widget.text() for widget in window.findChildren(QtWidgets.QLabel)] + [window.log.toPlainText()]
+    assert not any("blender" in text.lower() for text in texts)

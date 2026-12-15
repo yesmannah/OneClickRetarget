@@ -10,7 +10,7 @@ import traceback
 from dataclasses import fields
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, QSettings, Qt, QTimer
+from PySide6.QtCore import QItemSelectionModel, QPointF, QRectF, QSettings, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPen, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -277,7 +277,7 @@ class ExportDialog(QDialog):
         form.addRow("Suffix", self.suffix_edit)
         self.format_combo = QComboBox()
         for name in WRITE_FORMATS:
-            self.format_combo.addItem({"glb": "glTF binary (.glb)", "bvh": "BVH (.bvh)", "fbx": "FBX (.fbx, written through Blender)"}[name], name)
+            self.format_combo.addItem({"glb": "glTF binary (.glb)", "bvh": "BVH (.bvh)", "fbx": "FBX (.fbx)"}[name], name)
         self.format_combo.setCurrentIndex(WRITE_FORMATS.index(write_format))
         form.addRow("Format", self.format_combo)
         hint = QLabel("One file per animation, named Prefix + animation name + Suffix. Whether existing files are replaced is the 'Overwrite Existing' option.")
@@ -434,7 +434,7 @@ class MainWindow(QMainWindow):
             "Off: the Target Transform is for viewing only. The Source Transform is always for viewing only.",
         )
         self.stay_box = QCheckBox()
-        self.stay_box.setChecked(True)
+        self.stay_box.setChecked(False)
         self._scan_id = 0
         self._scan: dict | None = None
         self._scan_results: queue.Queue = queue.Queue()
@@ -598,6 +598,10 @@ class MainWindow(QMainWindow):
         self.play_button.setObjectName("small")
         self.play_button.setFixedWidth(72)
         self.play_button.clicked.connect(self.toggle_play)
+        self.pose_button = QPushButton("Reference Pose")
+        self.pose_button.setObjectName("small")
+        self.pose_button.setToolTip("Stop the animation and stand both characters in their reference pose (T-pose). Click an animation in the list to play it again.")
+        self.pose_button.clicked.connect(self.show_reference_pose)
         self.animation_label = QLabel("")
         self.animation_label.setMinimumWidth(120)
         self.slider = QSlider(Qt.Orientation.Horizontal)
@@ -615,7 +619,7 @@ class MainWindow(QMainWindow):
         self.mesh_box.setToolTip("Draw the characters' meshes, when their files have one.")
         self.mesh_box.setChecked(True)
         self.mesh_box.toggled.connect(self.view_changed)
-        for widget in (self.play_button, self.animation_label, self.slider, self.frame_label, self.bones_box, self.mesh_box):
+        for widget in (self.play_button, self.pose_button, self.animation_label, self.slider, self.frame_label, self.bones_box, self.mesh_box):
             transport.addWidget(widget, 1 if widget is self.slider else 0)
         right_layout.addWidget(transport_bar)
 
@@ -635,7 +639,7 @@ class MainWindow(QMainWindow):
         self.update_animations_heading()
         self.write_log("Left drag: orbit.  Right drag: pan.  Wheel: zoom.  Double click: reset the view.")
         if not find_blender():
-            self.write_log("Blender was not found: FBX files cannot be read or written (glTF, GLB and BVH work).")
+            self.write_log("The FBX converter was not found: FBX files cannot be read or written (glTF, GLB and BVH work). See the README.")
 
     @staticmethod
     def _number(low: float, high: float, step: float, value: float) -> QDoubleSpinBox:
@@ -706,7 +710,7 @@ class MainWindow(QMainWindow):
             while thread.is_alive():
                 seconds = time.perf_counter() - started
                 self.status.setText(
-                    (f"Converting {role.lower()} '{name}' with Blender..." if through_blender else f"Loading {role.lower()} '{name}'...") + f"   {seconds:.0f} s"
+                    (f"Converting {role.lower()} '{name}' (FBX)..." if through_blender else f"Loading {role.lower()} '{name}'...") + f"   {seconds:.0f} s"
                 )
                 self.load_gauge.setValue(LoadClock.percent(started, expected))
                 QApplication.processEvents()
@@ -1077,6 +1081,14 @@ class MainWindow(QMainWindow):
         self.play_time = 0.0
         self.animation_label.setText(self.current.name if self.current else "")
         self.prepare_animation()
+
+    def show_reference_pose(self) -> None:
+        """Back to the pose both characters stand in after loading. The selection for retargeting stays as it is."""
+        if self.animation_list.currentRow() >= 0:
+            # no row is current afterwards, so a click on the same animation plays it again
+            self.animation_list.setCurrentRow(-1, QItemSelectionModel.SelectionFlag.NoUpdate)
+        if self.current is not None:
+            self.animation_clicked(-1)
 
     def prepare_animation(self) -> None:
         """Computes every frame of the current animation for both characters, so playback only has to show them."""

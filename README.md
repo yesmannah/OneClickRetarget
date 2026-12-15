@@ -37,7 +37,8 @@ About the preview:
 
 - Left drag orbits, right drag pans, the wheel zooms, a double click resets the view.
 - `Source Transform`, `Target Transform`: move, rotate or scale the two characters in the preview. This does not affect the saved animations. (Location is in source character heights, rotation in degrees.)
-- `Stay in Place` keeps animations that walk away in view. It does not affect the saved animations.
+- `Stay in Place` (off by default) keeps animations that walk away in view. It does not affect the saved animations.
+- **Reference Pose**, next to Play / Pause, stops the animation and stands both characters in their reference pose again; the selection for retargeting stays.
 - `Bones` draws the skeletons as lines (source orange, target blue). Characters without a mesh (BVH) are always drawn this way.
 - `Mesh` shows or hides the meshes (glTF and FBX characters).
 - **Source Transform** and **Target Transform** (category Preview) move, turn and scale a character in the view. With **Save Target Transform** on, the saved animations hold the target as its Target Transform shows it: moved, turned and scaled as a whole, written on the root bone (command line: `--target-location X Y Z`, `--target-rotation X Y Z`, `--target-scale S`, in the target's own units, Y up, +Z forward). After saving, the file is read back and every bone is checked to be where the transform puts it. In an FBX the scale ends up in the bone lengths and the mesh, in a BVH as position keys on every joint, in a GLB as a scale on the root. The source is never saved, so the Source Transform is for viewing only. Not in the Unreal plugin.
@@ -259,7 +260,7 @@ Code map: `characterizer.py` (step 2), `retarget.py` (steps 3 to 5), `verify.py`
 
 ```
 .venv\Scripts\pip install -r requirements-dev.txt
-.venv\Scripts\python -m pytest tests                  (65 tests: math, detection, pose alignment, transfer, IK, root motion, error metric, files, window)
+.venv\Scripts\python -m pytest tests                  (66 tests: math, detection, pose alignment, transfer, IK, root motion, error metric, files, window)
 .venv\Scripts\python tools\make_sample_rigs.py        (regenerates samples/)
 .venv\Scripts\python -m PyInstaller --noconfirm --windowed --name OneClickRetarget --exclude-module tkinter run.py
 ```
