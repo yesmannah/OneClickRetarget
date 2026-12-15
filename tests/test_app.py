@@ -126,3 +126,8 @@ def test_preview_transform_and_ik_option(window):
     window.option_boxes["enable_ik"].setChecked(False)
     assert not window.session.retargeter.ik_limbs
     assert window.option_boxes["overwrite_existing"].isChecked()
+
+
+def test_save_target_transform_is_off_by_default(window):
+    assert not window.save_transform_box.isChecked()
+    assert not window.session.options.apply_target_transform

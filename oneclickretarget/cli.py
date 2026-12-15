@@ -32,6 +32,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-extra-bones", action="store_true", help="leave twist bones and other bones outside the chains in their reference pose")
     parser.add_argument("--no-key-all-bones", action="store_true", help="write keys only for bones that move")
     parser.add_argument("--no-verify", action="store_true")
+    parser.add_argument("--target-location", type=float, nargs=3, metavar=("X", "Y", "Z"), help="move the target in the saved animations (its own units, Y up, +Z forward)")
+    parser.add_argument("--target-rotation", type=float, nargs=3, metavar=("X", "Y", "Z"), help="turn the target in the saved animations (degrees)")
+    parser.add_argument("--target-scale", type=float, help="scale the target in the saved animations")
     parser.add_argument("--samples", type=int, default=12, help="poses compared per animation")
     parser.add_argument("--tolerance", type=float, default=1.0, help="degrees above which a chain is marked FAIL")
     parser.add_argument("--info", action="store_true", help="show the detected chains and stop")
@@ -67,6 +70,11 @@ def main(argv: list[str] | None = None) -> int:
     options.key_all_bones = not args.no_key_all_bones
     options.move_twist_and_extra_bones = not args.no_extra_bones
     options.verify = not args.no_verify
+    if args.target_location or args.target_rotation or args.target_scale:
+        options.apply_target_transform = True
+        options.target_location = tuple(args.target_location or (0.0, 0.0, 0.0))
+        options.target_rotation = tuple(args.target_rotation or (0.0, 0.0, 0.0))
+        options.target_scale = args.target_scale or 1.0
     options.samples_per_animation = args.samples
     options.tolerance_degrees = args.tolerance
 

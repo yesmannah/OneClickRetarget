@@ -13,7 +13,7 @@ import numpy as np
 from . import characterizer
 from .characterizer import Definition, ManualBones
 from .formats import default_write_format, export_animation, load_character
-from .mathutil import qfrom_axis_angle, qmul
+from .mathutil import qfrom_axis_angle, qfrom_euler, qinv, qmul, qnormalize, qrot
 from .retarget import Options, RetargetError, Retargeter
 from .skeleton import Animation, Character, forward_kinematics, remap_animation
 from .verify import Report, verify_animations
@@ -157,6 +157,25 @@ class Session:
         result = self.retargeter.retarget(animation.t, animation.r, animation.s)
         return Animation(name or animation.name, animation.fps, result["t"], result["r"], result["s"]), float(result["largest_correction"])
 
+    def _check_transform_in_file(self, reloaded: Character, read_back: Animation, wanted: Animation, report: Report) -> None:
+        """Bone directions do not show a wrong size or place, so the bones of the saved file are compared by position."""
+        names = [name for name in self.target.skeleton.names if reloaded.skeleton.index(name) >= 0]
+        frames = min(read_back.num_frames, wanted.num_frames)
+        if not names or frames == 0:
+            return
+        in_file = _bone_positions(reloaded, read_back)[:frames, [reloaded.skeleton.index(name) for name in names]]
+        expected = _bone_positions(self.target, wanted)[:frames, [self.target.skeleton.index(name) for name in names]]
+        size = float(np.ptp(expected[0], axis=0).max()) or 1.0
+        off = float(np.linalg.norm(in_file - expected, axis=-1).max()) / size
+        if off > 0.005:
+            report.messages.append(
+                f"ERROR: the Target Transform did not arrive in '{read_back.name}' as asked: bones are up to {100.0 * off:.1f}% of the "
+                "character's size away from where they should be."
+            )
+            report.transform_ok = False
+        else:
+            report.messages.append(f"Target Transform checked on the file read back: every bone is where it should be (within {100.0 * off:.3f}% of the character's size).")
+
     def export(self, animations: list[Animation], folder: str, write_format: str | None = None, progress=None) -> Report:
         """Retargets the animations, writes one file each into folder, reads the files back and measures the error.
 
@@ -182,6 +201,29 @@ class Session:
             if progress:
                 progress(done, steps, text)
 
+        moved = options.apply_target_transform and (
+            any(abs(value) > 1e-9 for value in (*options.target_location, *options.target_rotation)) or abs(options.target_scale - 1.0) > 1e-9
+        )
+        pivot_x = 0.0
+        if moved:
+            rest, _, _ = forward_kinematics(self.target.skeleton, self.target.skeleton.ref_r)
+            pivot_x = float(rest[retargeter.target_pelvis, 0])
+            report.messages.append(
+                "Target Transform is saved into the files (on the root bone): location "
+                f"{tuple(round(value, 4) for value in options.target_location)}, rotation {tuple(round(value, 2) for value in options.target_rotation)} deg, "
+                f"scale {options.target_scale:g}."
+            )
+            if write_format == "bvh" and abs(options.target_scale - 1.0) > 1e-9:
+                report.messages.append("BVH has no scale: the scale of the Target Transform is written as position keys on every joint instead.")
+
+        def transformed(animation: Animation, undo: bool = False) -> Animation:
+            return transform_roots(self.target, animation, options.target_location, options.target_rotation, options.target_scale, pivot_x, undo)
+
+        def transformed_back(reloaded: Character, animation: Animation) -> Animation:
+            # a BVH file holds the scale as joint positions, not on its root: only location and rotation are taken out
+            scale = 1.0 if write_format == "bvh" else options.target_scale
+            return transform_roots(reloaded, animation, options.target_location, options.target_rotation, scale, pivot_x, True)
+
         started = time.perf_counter()
         largest = 0.0
         written: list[tuple[Animation, Animation, str]] = []
@@ -189,6 +231,8 @@ class Session:
             tell(2 * index, f"Retargeting '{animation.name}'...")
             result, correction = self.retarget_animation(animation, options.prefix + animation.name + options.suffix)
             largest = max(largest, correction)
+            if moved:
+                result = transformed(result)
             tell(2 * index + 1, f"Writing '{result.name}.{write_format}'...")
             try:
                 path = export_animation(self.target, result, folder, write_format, options.key_all_bones, options.overwrite_existing)
@@ -219,15 +263,59 @@ class Session:
                 try:
                     reloaded = load_character(path)
                     reloaded.skeleton.world_rot = self.target.skeleton.world_rot
-                    pairs.append((animation, reloaded.skeleton, reloaded.animations[0]))
+                    read_back = reloaded.animations[0]
+                    if moved:
+                        self._check_transform_in_file(reloaded, read_back, result, report)  # result already holds the transform
+                        # the source has not been moved: the comparison needs the result without the transform, and the
+                        # transform that is taken out is the one that should be in the file
+                        read_back = transformed_back(reloaded, read_back)
+                    pairs.append((animation, reloaded.skeleton, read_back))
                 except Exception as error:
                     report.messages.append(f"WARNING: '{os.path.basename(path)}' could not be read back ({error}); it was measured before writing instead.")
-                    pairs.append((animation, self.target.skeleton, result))
+                    pairs.append((animation, self.target.skeleton, transformed(result, True) if moved else result))
                     in_memory += 1
             report.verified_on = "measured on the files read back from disk" if in_memory == 0 else "some measured in memory"
             verify_animations(retargeter, pairs, report, options.samples_per_animation, options.tolerance_degrees)
+            if not report.transform_ok:
+                report.within_tolerance = False
         tell(steps, "Done.")
         return report
+
+
+def _bone_positions(character: Character, animation: Animation) -> np.ndarray:
+    positions, _, _ = forward_kinematics(character.skeleton, animation.r, animation.t, animation.s)
+    return positions
+
+
+def transform_roots(
+    character: Character, animation: Animation, location, rotation_degrees, scale: float, pivot_x: float = 0.0, undo: bool = False
+) -> Animation:
+    """Moves, turns and scales the whole character by changing only the keys of its root bones.
+
+    The transform is given in the program's space (Y up, the character facing +Z) and is the one the preview shows:
+    scale and turn around the point on the floor under the character, then move. undo takes it out again.
+    """
+    skeleton = character.skeleton
+    world = skeleton.world_rot
+    turn = qfrom_euler(np.asarray(rotation_degrees, dtype=np.float64)[[1, 0, 2]], "YXZ")
+    location = np.asarray(location, dtype=np.float64)
+    pivot = np.array([pivot_x, 0.0, 0.0])
+    scale = float(scale)
+    t, r, s = animation.t.copy(), animation.r.copy(), animation.s.copy()
+    for bone in np.nonzero(skeleton.parents < 0)[0]:
+        position = qrot(world, t[:, bone])
+        rotation = qmul(world, r[:, bone])
+        if undo:
+            position = qrot(qinv(turn), position - pivot - location) / scale + pivot
+            rotation = qmul(qinv(turn), rotation)
+            s[:, bone] = s[:, bone] / scale
+        else:
+            position = qrot(turn, scale * (position - pivot)) + pivot + location
+            rotation = qmul(turn, rotation)
+            s[:, bone] = s[:, bone] * scale
+        t[:, bone] = qrot(qinv(world), position)
+        r[:, bone] = qnormalize(qmul(qinv(world), rotation))
+    return Animation(animation.name, animation.fps, t, r, s)
 
 
 def rest_height(character: Character) -> float:

@@ -60,6 +60,8 @@ if start is not None:
     bpy.context.scene.frame_end = int(round(end))
 # A scaled armature object (0.01 on characters made in centimetres) makes Unreal reject the bind pose and take the first
 # frame of the animation as the reference pose instead. The scale is moved into the bones, the meshes and the keys.
+if start is not None:
+    bpy.context.scene.frame_set(int(start))
 for armature in [item for item in bpy.data.objects if item.type == "ARMATURE"]:
     factor = armature.scale[0]
     if abs(factor - 1.0) < 1e-6 or max(abs(value - factor) for value in armature.scale) > 1e-6 * abs(factor):
@@ -75,10 +77,15 @@ for armature in [item for item in bpy.data.objects if item.type == "ARMATURE"]:
     for action in bpy.data.actions:
         for curve in action.fcurves:
             if curve.data_path.startswith("pose.bones") and curve.data_path.endswith(".location"):
-                for key in curve.keyframe_points:
-                    key.co[1] *= factor
-                    key.handle_left[1] *= factor
-                    key.handle_right[1] *= factor
+                multiply = factor
+            elif curve.data_path == "scale":  # the armature object itself is keyed (a saved Target Transform)
+                multiply = 1.0 / factor
+            else:
+                continue
+            for key in curve.keyframe_points:
+                key.co[1] *= multiply
+                key.handle_left[1] *= multiply
+                key.handle_right[1] *= multiply
 bpy.ops.export_scene.fbx(filepath=destination, add_leaf_bones=False, bake_anim=True, bake_anim_use_nla_strips=False,
                          bake_anim_use_all_actions=True, bake_anim_simplify_factor=0.0, bake_anim_force_startend_keying=True)
 """

@@ -218,3 +218,58 @@ def test_export_reports_every_step(tmp_path):
     assert report.success
     assert [done for done, _, _ in seen] == [0, 1, 2, 3, 4, 5, 6] and {total for _, total, _ in seen} == {6}
     assert seen[0][2] == "Retargeting 'Walk'..." and seen[1][2].startswith("Writing 'Walk") and seen[4][2].startswith("Checking ")
+
+
+def test_target_transform_is_saved_on_the_root(tmp_path):
+    """Moved, turned and scaled as a whole: every bone of the saved file sits where the transform puts it."""
+    from oneclickretarget.session import Session
+    from oneclickretarget.skeleton import forward_kinematics
+    from oneclickretarget.mathutil import qfrom_euler, qrot
+
+    def positions(folder, **options):
+        session = Session()
+        session.source = load_character(sample("alpha.glb"))
+        session.target = load_character(sample("beta.glb"))
+        for key, value in options.items():
+            setattr(session.options, key, value)
+        report = session.export(session.source.animations[:1], str(folder))
+        assert report.success and report.max_error_degrees < 0.01, report.to_string(1.0)
+        assert 0.0 <= report.body_orientation_degrees < 30.0
+        saved = load_character(report.exported_files[0])
+        saved.skeleton.world_rot = session.target.skeleton.world_rot
+        animation = saved.animations[0]
+        pos, _, _ = forward_kinematics(saved.skeleton, animation.r, animation.t, animation.s)
+        rest, _, _ = forward_kinematics(session.target.skeleton, session.target.skeleton.ref_r)
+        return pos, rest[session.retargeter.target_pelvis, 0]
+
+    plain, pivot_x = positions(tmp_path / "plain")
+    location, rotation, scale = (0.5, 0.1, -2.0), (0.0, 90.0, 0.0), 1.5
+    moved, _ = positions(tmp_path / "moved", apply_target_transform=True, target_location=location, target_rotation=rotation, target_scale=scale)
+    pivot = np.array([pivot_x, 0.0, 0.0])
+    turn = qfrom_euler(np.array(rotation)[[1, 0, 2]], "YXZ")
+    expected = qrot(turn, scale * (plain - pivot)) + pivot + np.array(location)
+    assert np.abs(moved - expected).max() < 1e-4
+    assert np.abs(moved - plain).max() > 1.0  # and it really is somewhere else
+
+    # switched off: the numbers are ignored
+    off, _ = positions(tmp_path / "off", apply_target_transform=False, target_location=location, target_rotation=rotation, target_scale=scale)
+    assert np.abs(off - plain).max() < 1e-6
+
+
+def test_target_transform_is_checked_on_the_saved_file(tmp_path):
+    from oneclickretarget.session import Session
+
+    for write_format in ("glb", "bvh"):
+        session = Session()
+        session.source = load_character(sample("alpha.glb"))
+        session.target = load_character(sample("beta.glb"))
+        session.options.apply_target_transform = True
+        session.options.target_location = (10.0, 0.0, 5.0)
+        session.options.target_rotation = (0.0, -45.0, 0.0)
+        session.options.target_scale = 2.0
+        report = session.export(session.source.animations[:1], str(tmp_path / write_format), write_format)
+        text = report.to_string(1.0)
+        assert report.success and report.transform_ok, text
+        assert "every bone is where it should be" in text
+        assert ("BVH has no scale" in text) == (write_format == "bvh")
+        assert report.max_error_degrees < 0.01, text

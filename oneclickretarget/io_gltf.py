@@ -461,6 +461,10 @@ def export_gltf(character: Character, animations: list[Animation], path: str, ke
             if np.abs(translation - skeleton.ref_t[bone]).max() > tolerance:
                 samplers.append({"input": time_accessor, "output": writer.add_accessor(translation, "VEC3"), "interpolation": "LINEAR"})
                 channels.append({"sampler": len(samplers) - 1, "target": {"node": node_id, "path": "translation"}})
+            scale = animation.s[:, bone]
+            if np.abs(scale - skeleton.ref_s[bone]).max() > 1e-6 * (1.0 + float(np.abs(skeleton.ref_s[bone]).max())):
+                samplers.append({"input": time_accessor, "output": writer.add_accessor(scale, "VEC3"), "interpolation": "LINEAR"})
+                channels.append({"sampler": len(samplers) - 1, "target": {"node": node_id, "path": "scale"}})
         doc["animations"].append({"name": animation.name, "samplers": samplers, "channels": channels})
     if not doc["animations"]:
         del doc["animations"]

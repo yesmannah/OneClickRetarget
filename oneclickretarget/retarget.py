@@ -52,6 +52,12 @@ class Options:
     tolerance_degrees: float = 1.0
     prefix: str = ""
     suffix: str = "_RTG"
+    # not in the Unreal plugin: the target can be moved, turned and scaled as a whole in the saved animations.
+    # Y is up and +Z is where the character faces; location is in the target's own units, rotation in degrees.
+    apply_target_transform: bool = False
+    target_location: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    target_rotation: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    target_scale: float = 1.0
 
 
 @dataclass

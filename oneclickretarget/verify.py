@@ -44,6 +44,8 @@ class Report:
     verified_on: str = ""
     # largest angle between the body frame (hips and spine) of the source and of the result; -1 if not measured
     body_orientation_degrees: float = -1.0
+    # False when a Target Transform was asked for and the saved file does not hold it
+    transform_ok: bool = True
 
     def to_string(self, tolerance_degrees: float) -> str:
         lines = ["RESULT: retarget finished." if self.success else "RESULT: retarget FAILED."]
@@ -66,7 +68,9 @@ class Report:
                     f"Body orientation (hips and spine as a whole) differs from the source by at most {self.body_orientation_degrees:.1f} deg "
                     f"(above {BODY_ORIENTATION_LIMIT:.0f} deg the body faces another way; smaller values come from different proportions)."
                 )
-            if self.within_tolerance:
+            if not self.transform_ok:
+                lines.append("VERDICT: NOT as asked: the Target Transform is not in the saved files (see the error above).")
+            elif self.within_tolerance:
                 lines.append("VERDICT: every measured chain follows the source within the tolerance.")
             elif self.max_error_degrees <= tolerance_degrees:
                 lines.append("VERDICT: measured chains are within the tolerance, but some target chains are unmapped (see above).")

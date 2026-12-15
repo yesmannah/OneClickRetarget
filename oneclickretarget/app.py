@@ -351,8 +351,8 @@ class MainWindow(QMainWindow):
         self.transform_spins: list[list[QDoubleSpinBox]] = []
         for slot, role in enumerate(("Source", "Target")):
             tip = (
-                "Move, rotate or scale this character in the preview. This does not affect the saved animations. "
-                "Location is in source character heights, rotation in degrees."
+                "Move, rotate or scale this character in the preview. Location is in source character heights, rotation in degrees. "
+                + ("The source is never saved, so this is for viewing only." if slot == 0 else "Saved into the animations only when 'Save Target Transform' is on.")
             )
             members = preview.add_group(f"{role} Transform", tip)
             spins: list[QDoubleSpinBox] = []
@@ -375,6 +375,12 @@ class MainWindow(QMainWindow):
             for member in members:
                 member.setVisible(False)
             self.transform_spins.append(spins)
+        self.save_transform_box = QCheckBox()
+        preview.add_row(
+            "Save Target Transform", self.save_transform_box,
+            "On: the saved animations hold the target as the Target Transform shows it, moved, turned and scaled as a whole (on its root bone). "
+            "Off: the Target Transform is for viewing only. The Source Transform is always for viewing only.",
+        )
         self.stay_box = QCheckBox()
         self.stay_box.setChecked(True)
         self.stay_box.toggled.connect(self.view_changed)
@@ -940,6 +946,13 @@ class MainWindow(QMainWindow):
 
         def step(done: int, total: int, text: str) -> None:
             state.update(done=done, total=max(total, 1), text=text, step_started=time.perf_counter())
+
+        values = [spin.value() for spin in self.transform_spins[1]]
+        view_scale = self.viewport.actors[1].scale or 1.0
+        session.options.apply_target_transform = self.save_transform_box.isChecked()
+        session.options.target_location = tuple(value / view_scale for value in values[0:3])  # preview units -> the target's units
+        session.options.target_rotation = tuple(values[3:6])
+        session.options.target_scale = values[6]
 
         def work() -> None:
             try:
