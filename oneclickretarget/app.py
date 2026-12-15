@@ -11,7 +11,7 @@ from dataclasses import fields
 
 import numpy as np
 from PySide6.QtCore import QItemSelectionModel, QPointF, QRectF, QSettings, Qt, QTimer
-from PySide6.QtGui import QColor, QPainter, QPen, QTextCharFormat, QTextCursor
+from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QAbstractSpinBox,
@@ -1280,6 +1280,9 @@ def run(paths: list[str] | None = None, screenshot: str | None = None) -> int:
     configure_surface_format()
     app = QApplication.instance() or QApplication(sys.argv[:1])
     theme.apply(app)
+    icon = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "icon.png")
+    if os.path.isfile(icon):
+        app.setWindowIcon(QIcon(icon))
     window = MainWindow()
     theme.dark_title_bar(window)
     window.show()
