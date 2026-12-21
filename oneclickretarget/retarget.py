@@ -47,6 +47,9 @@ class Options:
     key_all_bones: bool = True
     # not in the Unreal plugin: twist bones and other bones outside the chains follow the source bone of the same name
     move_twist_and_extra_bones: bool = True
+    # not in the Unreal plugin: each animation is raised or lowered as a whole until the target's feet come as close
+    # to the floor as the source's feet do
+    keep_feet_on_floor: bool = True
     verify: bool = True
     samples_per_animation: int = 12
     tolerance_degrees: float = 1.0
@@ -378,6 +381,23 @@ class Retargeter:
         self.source_lift = self._lift_to_floor(self.source_pose_pos, "Source")
         self.target_lift = self._lift_to_floor(self.target_pose_pos, "Target")
 
+        # Not in the Unreal plugin: foot bones (ankle and below) and the height each one has when the character stands
+        # on the floor, for the floor match in retarget(). A source whose reference pose is not on the floor says
+        # nothing about that height: there the lowest point its feet reach in an animation counts as standing.
+        self.source_floor_known = not np.any(self.source_lift)
+        source_ref_pos, _, _ = forward_kinematics(self.source, self.source.ref_r)
+        target_ref_pos, _, _ = forward_kinematics(self.target, self.target.ref_r)
+        target_ref_lowest = float(target_ref_pos[:, 1].min())
+        target_ref_lift = 0.0 if abs(target_ref_lowest) < 0.1 * float(np.ptp(target_ref_pos[:, 1])) else -target_ref_lowest
+        self.source_feet: list[int] = []
+        self.target_feet: list[int] = []
+        for name in ("LeftLeg", "RightLeg"):
+            if len(self.source_chains.get(name, ())) >= 3 and len(self.target_chains.get(name, ())) >= 3:
+                self.source_feet += self.source_chains[name][2:]
+                self.target_feet += self.target_chains[name][2:]
+        self.source_stand = source_ref_pos[self.source_feet, 1] if self.source_feet else np.zeros(0)
+        self.target_stand = target_ref_pos[self.target_feet, 1] + target_ref_lift if self.target_feet else np.zeros(0)
+
         # pelvis travel is scaled by leg length, which keeps the feet from sliding
         source_leg = self._leg_length(self.source_chains, self.source_pose_pos)
         target_leg = self._leg_length(self.target_chains, self.target_pose_pos)
@@ -580,6 +600,18 @@ class Retargeter:
 
         out_t, out_r, out_s, pos, rot = self._solve(frames, wanted_rot, wanted_pos)
 
+        # Floor match. Pelvis heights carry over scaled by leg length, but feet differ in height, hips in width and
+        # soles in thickness, which leaves the target hovering or sunk in by a few centimetres. The whole animation
+        # is moved up or down by one amount so its feet come as close to the floor as the source's feet do.
+        floor_shift = 0.0
+        if self.options.keep_feet_on_floor and frames >= 2 and self.source_feet and not self.options.enable_ik:
+            source_gap = float((source_pos[:, self.source_feet, 1] - self.source_stand).min()) if self.source_floor_known else 0.0
+            target_gap = float((pos[:, self.target_feet, 1] - self.target_stand).min())
+            floor_shift = self.translation_scale * source_gap - target_gap
+            if abs(floor_shift) > 1e-9:
+                wanted_pos[self.target_pelvis] = wanted_pos[self.target_pelvis] + np.array([0.0, floor_shift, 0.0])
+                out_t, out_r, out_s, pos, rot = self._solve(frames, wanted_rot, wanted_pos)
+
         if self.generated_root >= 0:
             # root motion from the pelvis: follow it along the ground, turn with it around the vertical axis
             root = self.generated_root
@@ -639,6 +671,7 @@ class Retargeter:
             "source_rot": source_rot,
             "source_scale": source_scale,
             "largest_correction": np.float64(largest_correction),
+            "floor_shift": np.float64(floor_shift),
         }
 
     def _apply_constraints(self, out_r: np.ndarray, out_t: np.ndarray, out_s: np.ndarray) -> None:

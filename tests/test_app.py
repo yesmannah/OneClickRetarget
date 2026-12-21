@@ -199,3 +199,19 @@ def test_reference_pose_button_and_defaults(window):
     # the word for the converter behind FBX files is not shown anywhere in the window
     texts = [widget.text() for widget in window.findChildren(QtWidgets.QLabel)] + [window.log.toPlainText()]
     assert not any("blender" in text.lower() for text in texts)
+
+
+def test_number_fields_change_when_dragged_sideways(window):
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+
+    spin = window.transform_spins[1][3]  # target rotation X
+    edit = spin.lineEdit()
+    start = QPoint(10, 5)
+    QTest.mousePress(edit, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, start)
+    QTest.mouseMove(edit, start + QPoint(40, 0))
+    QTest.mouseRelease(edit, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, start + QPoint(40, 0))
+    assert spin.value() == pytest.approx(40.0)  # one degree per pixel
+    # a click without a drag changes nothing
+    QTest.mouseClick(edit, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, start)
+    assert spin.value() == pytest.approx(40.0)

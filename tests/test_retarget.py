@@ -138,6 +138,9 @@ def test_pelvis_travel_is_scaled_by_leg_length():
     source_travel = out["source_pos"][:, retargeter.source_pelvis] - retargeter.source_pose_pos[retargeter.source_pelvis]
     target_travel = out["pos"][:, retargeter.target_pelvis] - retargeter.target_pose_pos[retargeter.target_pelvis]
     assert np.abs(source_travel[:, 2]).max() > 1.0  # the walk really travels
+    # the floor match moves the whole animation up or down by one small amount; the rest is the scaled source travel
+    target_travel[:, 1] -= out["floor_shift"]
+    assert abs(out["floor_shift"]) < 0.01 * np.ptp(retargeter.target_pose_pos[:, 1])
     assert np.allclose(target_travel, source_travel * retargeter.translation_scale, atol=1e-6)
     # alpha is in metres with 0.84 m legs, beta in centimetres with 90 cm legs
     assert retargeter.translation_scale == pytest.approx(107.2, abs=0.1)
@@ -388,3 +391,16 @@ def test_a_helper_bone_between_ankle_and_toe_does_not_stand_the_target_on_its_to
         out = session.retargeter.retarget(animation.t, animation.r, animation.s)
         wanted = plain.retargeter.retarget(reference.t, reference.r, reference.s)
         assert qangle(out["r"], wanted["r"]).max() < 0.01
+
+
+def test_floor_match_puts_the_feet_as_close_to_the_floor_as_the_source():
+    session = make_session()
+    retargeter = session.retargeter
+    walk = session.source.animations[0]
+    out = retargeter.retarget(walk.t, walk.r, walk.s)
+    source_gap = (out["source_pos"][:, retargeter.source_feet, 1] - retargeter.source_stand).min()
+    target_gap = (out["pos"][:, retargeter.target_feet, 1] - retargeter.target_stand).min()
+    assert target_gap == pytest.approx(source_gap * retargeter.translation_scale, abs=1e-6)
+    assert out["floor_shift"] != 0.0
+    off = make_session(keep_feet_on_floor=False)
+    assert off.retargeter.retarget(walk.t, walk.r, walk.s)["floor_shift"] == 0.0

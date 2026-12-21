@@ -43,7 +43,7 @@ To try it straight away, load `samples/alpha.glb` as the source and `samples/bet
 About the preview:
 
 - Left drag orbits, right drag pans, the wheel zooms, a double click resets the view.
-- `Source Transform`, `Target Transform`: move, rotate or scale the two characters in the preview. This does not affect the saved animations. (Location is in source character heights, rotation in degrees.)
+- `Source Transform`, `Target Transform`: move, rotate or scale the two characters in the preview. This does not affect the saved animations. (Location is in source character heights, rotation in degrees.) Drag a number field left or right to change its value, as in Unreal (hold Ctrl for fine steps); a plain click lets you type.
 - `Stay in Place` (off by default) keeps animations that walk away in view. It does not affect the saved animations.
 - **Reference Pose**, next to Play / Pause, stops the animation and stands both characters in their reference pose again; the selection for retargeting stays.
 - `Bones` draws the skeletons as lines (source orange, target blue). Characters without a mesh (BVH) are always drawn this way.
@@ -78,6 +78,7 @@ An end bone (hand, foot, chest, head) has to be below its start bone in the hier
 | Match Bone Directions Per Frame | on | In every frame, turn the bones of those chains until they point exactly like the source. Needed when the source animation has translation or scale keys on bones, and for a single target bone that stands for several source bones. Skipped when `Enable IK` is on |
 | Enable IK | off | IK pass that matches hand and foot positions. Bone directions match less well when on |
 | Key All Bones | on | Write keys for bones that do not move too |
+| Keep Feet On Floor | on | Each animation is raised or lowered as a whole until the target's feet come as close to the floor as the source's feet do. Feet differ in height and soles in thickness, which would otherwise leave the target hovering or sunk in by a few centimetres. Skipped when IK is on. Not in the Unreal plugin; `--no-floor-match` turns it off. |
 | Move Twist And Extra Bones | on | Twist bones and other bones below the pelvis that are in no chain follow the source bone of the same name. Not in the Unreal plugin (there they keep their reference pose); `--no-extra-bones` on the command line |
 | Overwrite Existing | on | Replace the results of an earlier run. Off: existing files are kept and the new ones get a number (`Walk_RTG_1.glb`) |
 | Verify | on | Read the exported files back and measure the error |
@@ -267,7 +268,7 @@ Code map: `characterizer.py` (step 2), `retarget.py` (steps 3 to 5), `verify.py`
 
 ```
 .venv\Scripts\pip install -r requirements-dev.txt
-.venv\Scripts\python -m pytest tests                  (66 tests: math, detection, pose alignment, transfer, IK, root motion, error metric, files, window)
+.venv\Scripts\python -m pytest tests                  (69 tests: math, detection, pose alignment, transfer, IK, root motion, error metric, files, window)
 .venv\Scripts\python tools\make_sample_rigs.py        (regenerates samples/)
 .venv\Scripts\python -m PyInstaller OneClickRetarget.spec --noconfirm
 .venv\Scripts\python tools\bundle_converter.py

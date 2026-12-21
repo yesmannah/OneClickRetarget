@@ -10,7 +10,7 @@ import traceback
 from dataclasses import fields
 
 import numpy as np
-from PySide6.QtCore import QItemSelectionModel, QPointF, QRectF, QSettings, Qt, QTimer
+from PySide6.QtCore import QEvent, QItemSelectionModel, QObject, QPointF, QRectF, QSettings, Qt, QTimer
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -56,6 +56,53 @@ from .viewport import Viewport, configure_surface_format
 NONE_LABEL = "(none)"
 # distance between the two characters, in source heights
 SPACING = 1.25
+
+
+class DragFilter(QObject):
+    """Watches the text field of a number box and turns a sideways drag into a change of its value."""
+
+    DRAG_START = 3  # pixels the mouse has to travel before a press counts as a drag
+
+    def __init__(self, spin: QDoubleSpinBox, per_pixel: float) -> None:
+        super().__init__(spin)
+        self.spin = spin
+        self.per_pixel = per_pixel
+        self.press_x: float | None = None
+        self.last_x = 0.0
+        self.dragging = False
+
+    def eventFilter(self, watched, event) -> bool:
+        kind = event.type()
+        if kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+            self.press_x = self.last_x = event.globalPosition().x()
+            self.dragging = False
+        elif kind == QEvent.Type.MouseMove and self.press_x is not None:
+            x = event.globalPosition().x()
+            if not self.dragging and abs(x - self.press_x) >= self.DRAG_START:
+                self.dragging = True
+                self.last_x = self.press_x
+            if self.dragging:
+                fine = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+                self.spin.setValue(self.spin.value() + (x - self.last_x) * self.per_pixel * (0.1 if fine else 1.0))
+                self.last_x = x
+                return True
+        elif kind == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+            was_dragging, self.press_x, self.dragging = self.dragging, None, False
+            if was_dragging:
+                self.spin.lineEdit().deselect()
+                return True
+        return False
+
+
+class DragSpinBox(QDoubleSpinBox):
+    """A number field that also changes when it is dragged left or right, as in the Unreal details panel.
+    A plain click still puts the text cursor in it for typing. Hold Ctrl while dragging for fine steps."""
+
+    def __init__(self, per_pixel: float) -> None:
+        super().__init__()
+        self.drag_filter = DragFilter(self, per_pixel)
+        self.lineEdit().setCursor(Qt.CursorShape.SizeHorCursor)
+        self.lineEdit().installEventFilter(self.drag_filter)
 
 
 class Category(QWidget):
@@ -457,6 +504,7 @@ class MainWindow(QMainWindow):
                 ("match_chain_bone_counts", "Match Chain Bone Counts", "When a chain has a short extra bone at its end on one side only, cut the longer chain so the bone counts match."),
                 ("match_bone_directions_per_frame", "Match Bone Directions Per Frame", "Turn the bones of matching chains, frame by frame, until they point exactly like the source."),
                 ("enable_ik", "Enable IK", "IK pass that matches hand and foot positions. Bone directions match slightly less well when on. Match Chain Bone Counts and Match Bone Directions Per Frame are skipped."),
+                ("keep_feet_on_floor", "Keep Feet On Floor", "Raise or lower each animation as a whole until the target's feet come as close to the floor as the source's feet do. Skipped when IK is on. Not in the Unreal plugin."),
                 ("move_twist_and_extra_bones", "Move Twist And Extra Bones", "Twist bones and other bones outside the detected chains follow the source bone of the same name. Not in the Unreal plugin."),
             ),
             "Output": (
@@ -643,8 +691,8 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _number(low: float, high: float, step: float, value: float) -> QDoubleSpinBox:
-        """A number field without arrow buttons, as in the Unreal details panel (wheel and arrow keys still step it)."""
-        spin = QDoubleSpinBox()
+        """A number field without arrow buttons, as in the Unreal details panel: drag it sideways, or use the wheel or arrow keys."""
+        spin = DragSpinBox(1.0 if step >= 1.0 else step / 10.0)
         spin.setRange(low, high)
         spin.setSingleStep(step)
         spin.setDecimals(2)
