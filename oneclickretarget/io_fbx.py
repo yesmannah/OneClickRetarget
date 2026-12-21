@@ -139,7 +139,8 @@ def find_blender() -> str | None:
         numbers = re.findall(r"\d+", os.path.basename(os.path.dirname(path)))
         return tuple(int(number) for number in numbers)
 
-    candidates = sorted(set(candidates), key=version, reverse=True)
+    # Blender 3.6 first: the version the bundled converter and the other Character Studio tools use
+    candidates = sorted(set(candidates), key=lambda path: (version(path)[:2] == (3, 6), version(path)), reverse=True)
     return candidates[0] if candidates else None
 
 
