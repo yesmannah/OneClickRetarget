@@ -134,6 +134,7 @@ class Retargeter:
         self.source_pose_r = source.ref_r.copy()
         self.target_pose_r = target.ref_r.copy()
 
+        self._skip_foot_helpers()
         # with IK on, the chains keep their full length: the IK goals sit at their ends
         if self.options.exact_bone_alignment and self.options.match_chain_bone_counts and not self.options.enable_ik:
             self._match_chain_bone_counts()
@@ -171,6 +172,28 @@ class Retargeter:
             if bones and chain.name not in chains:
                 chains[chain.name] = bones
         return chains
+
+    def _skip_foot_helpers(self) -> None:
+        """A leg is hip, knee, ankle and toe. A skeleton that has more bones between the ankle and the toe than the
+        other one (a short helper that drops from the ankle to the sole) would have that helper lined up with the other
+        skeleton's whole foot, which stands the character on its toes. The helper is left out of the chain instead."""
+        for name in ("LeftLeg", "RightLeg"):
+            source_bones, target_bones = self.source_chains.get(name), self.target_chains.get(name)
+            if not source_bones or not target_bones:
+                continue
+            for chains, skeleton, bones, other, role in (
+                (self.source_chains, self.source, source_bones, target_bones, "source"),
+                (self.target_chains, self.target, target_bones, source_bones, "target"),
+            ):
+                if len(other) < 4 or len(bones) <= len(other):
+                    continue
+                kept = bones[:3] + bones[len(bones) - (len(other) - 3):]
+                skipped = [skeleton.names[bone] for bone in bones if bone not in kept]
+                chains[name] = kept
+                self.note(
+                    f"Chain '{name}': the {role} has {len(skipped)} extra foot bone(s) between the ankle and the toe "
+                    f"({', '.join(skipped)}). The foot is matched from the ankle to '{skeleton.names[kept[-1]]}'."
+                )
 
     def _match_chain_bone_counts(self) -> None:
         """A leg that ends at the ankle on one skeleton and at the toes on the other is the same leg with one bone

@@ -258,7 +258,10 @@ def build_definition_from_hierarchy(skeleton: Skeleton) -> tuple[Definition | No
             path = path[1:]
         if len(path) < 3:
             return None, f"the leg starting at '{hierarchy.name(leg_starts[leg_index])}' has fewer than 3 bones"
-        path = path[:4]
+        # Not in the Unreal plugin: some skeletons put a short helper between the ankle and the toe bone (a "fore foot"
+        # that drops straight down to the sole). The leg ends at the toe bone, not at that helper.
+        toe = next((bone for bone in path[3:] if any(word in hierarchy.name(bone).lower() for word in ("toe", "ball"))), -1)
+        path = path[: path.index(toe) + 1] if toe >= 0 else path[:4]
         left = (leg_index == 0) == first_is_left
         definition.add("LeftLeg" if left else "RightLeg", hierarchy.name(path[0]), hierarchy.name(path[-1]))
 

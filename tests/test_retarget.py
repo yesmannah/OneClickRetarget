@@ -4,7 +4,7 @@ import pytest
 
 from conftest import sample
 from oneclickretarget.formats import load_character
-from oneclickretarget.mathutil import angle_between, normalize, qangle, qfrom_axis_angle, qinv, qmul
+from oneclickretarget.mathutil import angle_between, normalize, qangle, qfrom_axis_angle, qinv, qmul, qrot
 from oneclickretarget.retarget import Options
 from oneclickretarget.session import Session
 from oneclickretarget.skeleton import Animation, forward_kinematics
@@ -345,3 +345,46 @@ def test_report_carries_the_body_orientation():
     result, _ = session.retarget_animation(animation)
     verify_animations(retargeter, [(animation, session.target.skeleton, result)], report)
     assert 0.0 <= report.body_orientation_degrees < 30.0
+
+
+def with_fore_foot_bones(character):
+    """Puts a helper bone between each ankle and its toe bone that drops straight down from the ankle to the sole."""
+    for foot_name, toe_name, new_name in (("foot_l", "ball_l", "forefoot_l"), ("foot_r", "ball_r", "forefoot_r")):
+        old = character.skeleton
+        foot, toe = old.index(foot_name), old.index(toe_name)
+        positions, rotations, _ = forward_kinematics(old, old.ref_r)
+        drop = np.array([0.0, 0.8 * (positions[toe, 1] - positions[foot, 1]), 0.0])
+        local_drop = qrot(qinv(rotations[foot]), drop)
+        parents = np.where(old.parents >= toe, old.parents + 1, old.parents)
+        parents = np.insert(parents, toe, foot)
+        parents[toe + 1] = toe
+        ref_t = np.insert(old.ref_t, toe, local_drop, axis=0)
+        ref_t[toe + 1] = old.ref_t[toe] - local_drop
+        character.skeleton = type(old)(
+            old.names[:toe] + [new_name] + old.names[toe:], parents, ref_t, np.insert(old.ref_r, toe, [0.0, 0.0, 0.0, 1.0], axis=0),
+            np.insert(old.ref_s, toe, [1.0, 1.0, 1.0], axis=0), old.world_rot, {bone + (bone >= toe) for bone in old.end_sites},
+        )
+        for animation in character.animations:
+            animation.t = np.insert(animation.t, toe, local_drop, axis=1)
+            animation.t[:, toe + 1] -= local_drop
+            animation.r = np.insert(animation.r, toe, [0.0, 0.0, 0.0, 1.0], axis=1)
+            animation.s = np.insert(animation.s, toe, [1.0, 1.0, 1.0], axis=1)
+    return character
+
+
+def test_a_helper_bone_between_ankle_and_toe_does_not_stand_the_target_on_its_toes():
+    plain = make_session()
+    session = Session()
+    session.source = with_fore_foot_bones(load_character(sample("alpha.glb")))
+    session.target = load_character(sample("beta.glb"))
+    assert session.build(), session.messages
+    pair = next(pair for pair in session.retargeter.pairs if pair.name == "LeftLeg")
+    assert [session.source.skeleton.names[bone] for bone in pair.source_bones] == ["thigh_l", "calf_l", "foot_l", "ball_l"]
+    assert any("forefoot_l" in message for message in session.messages)
+    # the helper changes nothing about where the bones are, so the result is the one without it
+    for name in [animation.name for animation in session.source.animations][:3]:
+        animation = next(a for a in session.source.animations if a.name == name)
+        reference = next(a for a in plain.source.animations if a.name == name)
+        out = session.retargeter.retarget(animation.t, animation.r, animation.s)
+        wanted = plain.retargeter.retarget(reference.t, reference.r, reference.s)
+        assert qangle(out["r"], wanted["r"]).max() < 0.01
