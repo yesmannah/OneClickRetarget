@@ -68,8 +68,12 @@ def main() -> int:
         print(f"{setup}\n{os.path.getsize(setup) / 1e6:.0f} MB")
         return 0
     folder = os.path.join(ROOT, "dist", "OneClickRetarget")
+    # --folder=PATH packs another build folder, for when the program in dist/OneClickRetarget is running
+    for argument in sys.argv[1:]:
+        if argument.startswith("--folder="):
+            folder = os.path.abspath(argument.split("=", 1)[1])
     if not os.path.isfile(os.path.join(folder, "OneClickRetarget.exe")):
-        print("dist/OneClickRetarget/OneClickRetarget.exe is missing: build the program first.")
+        print(f"{folder}: OneClickRetarget.exe is missing: build the program first.")
         return 1
     if not os.path.isdir(os.path.join(folder, "fbx_converter")):
         print("Note: no fbx_converter folder, so this package reads and writes FBX only where Blender is installed.")
