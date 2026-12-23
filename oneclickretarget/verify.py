@@ -1,8 +1,11 @@
 """Measures how closely a retargeted animation follows its source, chain by chain. Same metric as the Unreal plugin.
 
 - Chains with the same number of bones: the direction of every bone is compared with its source bone.
+- The spine: the line from its lowest bone to the neck is compared, which is how far the character leans or bends.
 - Chains with different bone counts, or a single bone ("ends"): the first and the last bone have to turn exactly
   as far as their source bones do over the animation. Bones in between have no partner to compare with.
+- Legs whose standing feet are locked: thigh and shin are bent on purpose, so they are measured on their own and only
+  told, not judged; the foot still has to point like the source's.
 - The body as a whole: a frame built from the hips (right to left) and the spine (pelvis to chest) is compared between
   source and result. Bone directions alone can agree while the whole body faces the other way; this catches it.
 """
@@ -44,6 +47,8 @@ class Report:
     verified_on: str = ""
     # largest angle between the body frame (hips and spine) of the source and of the result; -1 if not measured
     body_orientation_degrees: float = -1.0
+    # largest angle by which a thigh or shin was turned to keep a standing foot still; -1 if feet are not locked
+    locked_leg_degrees: float = -1.0
     # False when a Target Transform was asked for and the saved file does not hold it
     transform_ok: bool = True
 
@@ -67,6 +72,11 @@ class Report:
                 lines.append(
                     f"Body orientation (hips and spine as a whole) differs from the source by at most {self.body_orientation_degrees:.1f} deg "
                     f"(above {BODY_ORIENTATION_LIMIT:.0f} deg the body faces another way; smaller values come from different proportions)."
+                )
+            if self.locked_leg_degrees >= 0.0:
+                lines.append(
+                    f"Lock Standing Feet turned thighs and shins by up to {self.locked_leg_degrees:.1f} deg to keep standing feet still. "
+                    "That is wanted and not counted as an error."
                 )
             if not self.transform_ok:
                 lines.append("VERDICT: NOT as asked: the Target Transform is not in the saved files (see the error above).")
@@ -126,6 +136,8 @@ class _Probe:
     segments: list[tuple[str, str, str, str]] = field(default_factory=list)
     # (source bone, target bone) that have to turn equally far over the animation
     turns: list[tuple[str, str]] = field(default_factory=list)
+    # like segments, but bent on purpose (Lock Standing Feet)
+    locked: list[tuple[str, str, str, str]] = field(default_factory=list)
     sum_degrees: float = 0.0
     max_degrees: float = 0.0
     num_samples: int = 0
@@ -134,15 +146,17 @@ class _Probe:
 def build_probes(retargeter: Retargeter) -> list[_Probe]:
     source, target = retargeter.source, retargeter.target
     probes = []
+    bent = {bone for _, leg in retargeter.lock_legs for bone in leg[:2]}
     for pair in retargeter.pairs:
         probe = _Probe(pair.name)
-        if pair.bridged or (pair.one_to_one and pair.segments and retargeter.options.exact_bone_alignment):
+        if pair.whole or pair.bridged or (pair.one_to_one and pair.segments and retargeter.options.exact_bone_alignment):
             for segment in pair.segments:
-                probe.segments.append(
+                (probe.locked if segment.target_from in bent else probe.segments).append(
                     (source.names[segment.source_from], source.names[segment.source_to], target.names[segment.target_from], target.names[segment.target_to])
                 )
         if not probe.segments:
-            probe.turns.append((source.names[pair.source_bones[0]], target.names[pair.target_bones[0]]))
+            if pair.target_bones[0] not in bent:
+                probe.turns.append((source.names[pair.source_bones[0]], target.names[pair.target_bones[0]]))
             # a target chain of one bone can only follow one source bone: it is given the first one
             # the tip of a BVH branch ("End Site") is a point without a rotation of its own: nothing to compare there
             if len(pair.target_bones) > 1 and pair.target_bones[-1] not in target.end_sites:
@@ -215,6 +229,13 @@ def verify_animations(
                 probe.max_degrees = max(probe.max_degrees, float(degrees.max()))
                 probe.num_samples += int(degrees.size)
                 sampled = True
+            for source_from, source_to, target_from, target_to in probe.locked:
+                indices = (source.index(source_from), source.index(source_to), result_skeleton.index(target_from), result_skeleton.index(target_to))
+                if min(indices) >= 0:
+                    source_dir, source_ok = normalize(source_pos[:, indices[1]] - source_pos[:, indices[0]])
+                    target_dir, target_ok = normalize(target_pos[:, indices[3]] - target_pos[:, indices[2]])
+                    degrees = angle_between(source_dir, target_dir)[source_ok & target_ok]
+                    report.locked_leg_degrees = max(report.locked_leg_degrees, float(degrees.max(initial=0.0)))
             for source_bone, target_bone in probe.turns:
                 source_index = source.index(source_bone)
                 target_index = result_skeleton.index(target_bone)

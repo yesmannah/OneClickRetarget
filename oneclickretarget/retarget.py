@@ -32,6 +32,20 @@ MAX_ALIGN_DEGREES = 150.0
 NOTABLE_ALIGN_DEGREES = 60.0
 # per-frame direction pass: beyond this it is not a leftover of moved or scaled bones
 MAX_FRAME_CORRECTION_DEGREES = 30.0
+# a foot within this share of the leg length of its lowest height stands on the floor
+STANDING_SHARE = 0.02
+# Lock Standing Feet: in leg lengths (per second). Slower than the first number a foot stands for sure, faster than the
+# second it certainly does not; the same for how high it is above its lowest stand. A foot is never moved further than
+# FOOT_REACH.
+FOOT_SPEED = (0.10, 0.28)
+FOOT_HEIGHT = (0.05, 0.12)
+FOOT_REACH = 0.12
+# A nearly straight leg has to bend a lot for a few millimetres, which looks like a snapping knee. The knee turns no
+# further than this many degrees for the foot's sake; the rest is left as a little sliding.
+FOOT_KNEE_DEGREES = 6.0
+LOCKED_FLOOR_PERCENTILE = 40.0
+# how firmly the foot is drawn back to where the transfer put it, against standing still
+FOOT_RETURN = 1e-5
 
 
 @dataclass
@@ -50,6 +64,8 @@ class Options:
     # not in the Unreal plugin: each animation is raised or lowered as a whole until the target's feet come as close
     # to the floor as the source's feet do
     keep_feet_on_floor: bool = True
+    # not in the Unreal plugin: while a foot of the source stands still, the target's foot stands still too
+    lock_standing_feet: bool = True
     verify: bool = True
     samples_per_animation: int = 12
     tolerance_degrees: float = 1.0
@@ -86,6 +102,8 @@ class ChainPair:
     target_params: np.ndarray | None = None
     # what gets aligned in the retarget pose and (when one_to_one or bridged) corrected per frame
     segments: list[Segment] = field(default_factory=list)
+    # the trunk: its one segment runs from the lowest spine bone to the neck and is turned as one piece
+    whole: bool = False
 
 
 class RetargetError(Exception):
@@ -303,6 +321,13 @@ class Retargeter:
             pair.source_params = _chain_params(source_pos, source_bones)
             pair.target_params = _chain_params(target_pos, target_bones)
 
+            trunk = self._trunk_segment(pair, source_pos, target_pos) if exact else None
+            if trunk is not None:
+                pair.whole = True
+                pair.one_to_one = len(source_bones) == len(target_bones)
+                pair.segments.append(trunk)
+                continue
+
             if len(target_bones) == 1:
                 # A chain of one bone has no direction of its own, but it has one towards the chain that hangs off
                 # it (neck -> head, clavicle -> upper arm). On the source the same stretch runs from the first bone
@@ -331,7 +356,31 @@ class Retargeter:
                 at = int(np.clip(np.searchsorted(pair.source_params, middle, side="right") - 1, 0, len(source_bones) - 2))
                 pair.segments.append(Segment(source_bones[at], source_bones[at + 1], target_bones[index], target_bones[index + 1]))
         if exact:
+            if any(pair.whole for pair in self.pairs):
+                self.note("The trunk is lined up as one piece, from the lowest spine bone to the neck; the spine keeps its own curve.")
             self.note(f"{num_exact} chains have the same bone count on both skeletons and were aligned bone by bone.")
+
+    def _trunk_segment(self, pair: ChainPair, source_pos: np.ndarray, target_pos: np.ndarray) -> Segment | None:
+        """The line from the lowest spine bone to the neck, for a spine that has a neck on both skeletons.
+
+        Not in the Unreal plugin. Spines differ in where their joints sit: a motion capture skeleton has a spine bone of
+        5 cm that points 40 degrees forward, where a game character has one of 15 cm. Copying the direction of each bone
+        gives that angle to the long bone and bends the whole character over, although every single bone "matches".
+        What has to agree is the trunk, so the spine keeps its own curve and is lined up as one piece.
+        """
+        if pair.name != "Spine" or len(pair.target_bones) < 2:
+            return None
+        for name in ("Neck", "Head"):
+            source_bones, target_bones = self.source_chains.get(name), self.target_chains.get(name)
+            if not source_bones or not target_bones:
+                continue
+            segment = Segment(pair.source_bones[0], source_bones[0], pair.target_bones[0], target_bones[0], limited=False)
+            below = bool(self.source.path_below(pair.source_bones[-1], segment.source_to)) and bool(self.target.path_below(pair.target_bones[-1], segment.target_to))
+            _, source_ok = normalize(source_pos[segment.source_to] - source_pos[segment.source_from])
+            _, target_ok = normalize(target_pos[segment.target_to] - target_pos[segment.target_from])
+            if below and source_ok and target_ok:
+                return segment
+        return None
 
     def _align_target_pose(self) -> None:
         """Turns the target's retarget pose until every segment points like its source segment."""
@@ -399,7 +448,7 @@ class Retargeter:
         self.target_stand = target_ref_pos[self.target_feet, 1] + target_ref_lift if self.target_feet else np.zeros(0)
 
         # pelvis travel is scaled by leg length, which keeps the feet from sliding
-        source_leg = self._leg_length(self.source_chains, self.source_pose_pos)
+        source_leg = self.source_leg = self._leg_length(self.source_chains, self.source_pose_pos)
         target_leg = self._leg_length(self.target_chains, self.target_pose_pos)
         if source_leg > 1e-9 and target_leg > 1e-9:
             self.translation_scale = target_leg / source_leg
@@ -422,6 +471,14 @@ class Retargeter:
             if "Root" in self.unmapped_target_chains:
                 self.unmapped_target_chains.remove("Root")
             self.note("Source has no root bone above the pelvis: root motion is generated from the pelvis.")
+
+        # legs whose standing foot can be held still: hip, knee, ankle and, if both have it, the toes
+        self.lock_legs: list[tuple[list[int], list[int]]] = []
+        if self.options.lock_standing_feet and not self.options.enable_ik:
+            for pair in self.pairs:
+                if pair.name in ("LeftLeg", "RightLeg") and len(pair.source_bones) >= 3 and len(pair.target_bones) >= 3:
+                    count = 4 if min(len(pair.source_bones), len(pair.target_bones)) >= 4 else 3
+                    self.lock_legs.append((list(pair.source_bones[:count]), list(pair.target_bones[:count])))
 
         # IK: arms and legs as two-bone limbs (start, middle, end), the goal sitting at the end bone
         self.ik_limbs: list[tuple[int, int, int, int, int, float]] = []
@@ -520,11 +577,12 @@ class Retargeter:
 
     # ---------------------------------------------------------------- runtime
 
-    def retarget(self, source_t: np.ndarray, source_r: np.ndarray, source_s: np.ndarray | None = None) -> dict[str, np.ndarray]:
+    def retarget(self, source_t: np.ndarray, source_r: np.ndarray, source_s: np.ndarray | None = None, fps: float = 30.0) -> dict[str, np.ndarray]:
         """Transfers source local transforms [F, B_source, ...] to the target.
 
         Returns local 't', 'r', 's' [F, B_target, ...], the target's global 'pos' and 'rot', the source's global
         'source_pos', 'source_rot' and 'source_scale', and 'largest_correction' (degrees) of the per-frame direction pass.
+        fps only tells how fast a foot moves (Lock Standing Feet).
         """
         source, target = self.source, self.target
         source_r = np.asarray(source_r, dtype=np.float64)
@@ -581,6 +639,9 @@ class Retargeter:
         # with IK on, the user chose hand and foot positions over bone directions: do not undo that
         if self.options.exact_bone_alignment and self.options.match_bone_directions_per_frame and not self.options.enable_ik:
             for pair in self.pairs:
+                if pair.whole:
+                    largest_correction = max(largest_correction, self._straighten_trunk(pair, wanted_rot, source_pos))
+                    continue
                 if not (pair.one_to_one or pair.bridged):
                     continue
                 for segment in pair.segments:
@@ -602,15 +663,34 @@ class Retargeter:
 
         # Floor match. Pelvis heights carry over scaled by leg length, but feet differ in height, hips in width and
         # soles in thickness, which leaves the target hovering or sunk in by a few centimetres. The whole animation
-        # is moved up or down by one amount so its feet come as close to the floor as the source's feet do.
+        # is moved up or down by one amount so its feet come as close to the floor as the source's feet do. The frames
+        # in which the source stands decide, not the single lowest one: one deep step would leave all others hovering.
         floor_shift = 0.0
         if self.options.keep_feet_on_floor and frames >= 2 and self.source_feet and not self.options.enable_ik:
-            source_gap = float((source_pos[:, self.source_feet, 1] - self.source_stand).min()) if self.source_floor_known else 0.0
-            target_gap = float((pos[:, self.target_feet, 1] - self.target_stand).min())
-            floor_shift = self.translation_scale * source_gap - target_gap
+            source_gap = (source_pos[:, self.source_feet, 1] - self.source_stand).min(axis=1)
+            target_gap = (pos[:, self.target_feet, 1] - self.target_stand).min(axis=1)
+            standing = source_gap <= source_gap.min() + STANDING_SHARE * self.source_leg
+            if not self.source_floor_known:
+                source_gap = source_gap - source_gap.min()
+            missing = self.translation_scale * source_gap - target_gap
+            # three of four standing frames end up at or above the source's height: a sole that dips in is seen more
+            # than one that is as much too high. With standing feet locked each foot is put on its height afterwards; the
+            # body then stays low enough for both legs to reach the floor.
+            floor_shift = float(np.percentile(missing[standing], LOCKED_FLOOR_PERCENTILE if self.lock_legs else 75.0))
             if abs(floor_shift) > 1e-9:
                 wanted_pos[self.target_pelvis] = wanted_pos[self.target_pelvis] + np.array([0.0, floor_shift, 0.0])
                 out_t, out_r, out_s, pos, rot = self._solve(frames, wanted_rot, wanted_pos)
+
+        foot_shift = 0.0
+        if self.lock_legs and frames >= 3:
+            for source_leg, target_leg in self.lock_legs:
+                offset = self._foot_offset(source_leg, target_leg, source_pos, pos, source_r, fps)
+                start, middle, end = target_leg[:3]
+                goal = _ease_knee(pos[:, start], pos[:, middle], pos[:, end], pos[:, end] + offset, FOOT_KNEE_DEGREES)
+                wanted_rot[start], wanted_rot[middle] = _two_bone_ik(pos[:, start], pos[:, middle], pos[:, end], rot[:, start], rot[:, middle], goal)
+                wanted_rot[end] = rot[:, end].copy()  # the foot keeps the orientation the transfer gave it
+                foot_shift = max(foot_shift, float(np.linalg.norm(offset, axis=1).max()))
+            out_t, out_r, out_s, pos, rot = self._solve(frames, wanted_rot, wanted_pos)
 
         if self.generated_root >= 0:
             # root motion from the pelvis: follow it along the ground, turn with it around the vertical axis
@@ -672,7 +752,69 @@ class Retargeter:
             "source_scale": source_scale,
             "largest_correction": np.float64(largest_correction),
             "floor_shift": np.float64(floor_shift),
+            "foot_shift": np.float64(foot_shift),
         }
+
+    def _foot_offset(self, source_leg: list[int], target_leg: list[int], source_pos: np.ndarray, pos: np.ndarray, source_r: np.ndarray, fps: float) -> np.ndarray:
+        """How far the foot has to move in each frame [F, 3] so that it stands still, at the right height, while the
+        source's foot does. Between two stands the offset runs smoothly from one to the other, so nothing jumps.
+
+        Legs of other proportions swing a little further or less far than the source's, and hips of another width turn
+        on a wider circle. The bones then point the same way, but the foot slides by some centimetres.
+        """
+        leg = self.source_leg
+        scale = self.translation_scale
+        frames = pos.shape[0]
+        pull = np.zeros(frames - 1)  # how firmly the step from one frame to the next is given, and which step
+        step = np.zeros((frames - 1, 2))
+        hold = np.zeros(frames)
+        height = np.zeros(frames)
+        for source_bone, target_bone in zip(source_leg[2:], target_leg[2:]):
+            at = self.source_feet.index(source_bone)
+            path = source_pos[:, source_bone]
+            speed = np.linalg.norm(np.gradient(path, axis=0), axis=1) * fps / leg
+            speed = np.convolve(np.pad(speed, 1, mode="edge"), [0.25, 0.5, 0.25], mode="valid")
+            above = path[:, 1] - self.source_stand[at]
+            floor = 0.0 if self.source_floor_known else float(np.percentile(above, 2.0))
+            above = above - floor
+            stands = _fade(speed, *FOOT_SPEED) * _fade(above / leg, *FOOT_HEIGHT)
+            firm = np.minimum(stands[1:], stands[:-1])
+            wanted = scale * np.diff(path[:, [0, 2]], axis=0) - np.diff(pos[:, target_bone][:, [0, 2]], axis=0)
+            pull += firm
+            step += firm[:, None] * wanted
+            hold += stands
+            height += stands * (scale * above - (pos[:, target_bone, 1] - self.target_stand[self.target_feet.index(target_bone)]))
+        if not np.any(pull > 0.0):
+            return np.zeros((frames, 3))
+        limit = FOOT_REACH * leg * scale
+        # an animation made to loop has to end where it starts
+        loop = bool(np.abs(np.sum(source_r[0] * source_r[-1], axis=-1)).min() > 0.99995)
+        level = np.divide(step, pull[:, None], out=np.zeros_like(step), where=pull[:, None] > 1e-9)
+        ground = _smooth_path(pull + 0.02, pull[:, None] * level / (pull + 0.02)[:, None], np.full(frames, FOOT_RETURN), np.zeros((frames, 2)), loop)
+        up = _smooth_path(np.full(frames - 1, 5.0), np.zeros((frames - 1, 1)), hold + 1e-3, np.clip(height, -2 * limit, 2 * limit)[:, None], loop)
+        offset = np.stack([ground[:, 0], up[:, 0], ground[:, 1]], axis=1)
+        length = np.linalg.norm(offset, axis=1, keepdims=True)
+        return offset * np.where(length > 1e-12, limit * np.tanh(length / limit) / np.maximum(length, 1e-12), 1.0)
+
+    def _straighten_trunk(self, pair: ChainPair, wanted_rot: dict[int, np.ndarray], source_pos: np.ndarray) -> float:
+        """Turns all spine bones by one rotation per frame so the line from the lowest one to the neck points like the
+        source's. Returns the largest turn in degrees."""
+        segment = pair.segments[0]
+        stops = [*pair.target_bones, segment.target_to]
+        line = np.zeros_like(source_pos[:, 0])
+        for bone, following in zip(stops[:-1], stops[1:]):
+            offset = qrot(qinv(self.target_pose_rot[bone]), self.target_pose_pos[following] - self.target_pose_pos[bone])
+            line = line + qrot(wanted_rot[bone], offset)
+        target_dir, target_ok = normalize(line)
+        source_dir, source_ok = normalize(source_pos[:, segment.source_to] - source_pos[:, segment.source_from])
+        degrees = angle_between(source_dir, target_dir)
+        apply = target_ok & source_ok & (degrees >= 0.0005) & (degrees <= MAX_ALIGN_DEGREES)
+        if not np.any(apply):
+            return 0.0
+        turn = qbetween(target_dir, source_dir)
+        for bone in pair.target_bones:
+            wanted_rot[bone] = np.where(apply[:, None], qnormalize(qmul(turn, wanted_rot[bone])), wanted_rot[bone])
+        return float(degrees[apply].max())
 
     def _apply_constraints(self, out_r: np.ndarray, out_t: np.ndarray, out_s: np.ndarray) -> None:
         """Turns the target's constrained helper bones (VRM roll, aim and rotation constraints) the way the file asks.
@@ -745,6 +887,64 @@ class Retargeter:
     def retarget_pose_locals(self) -> tuple[np.ndarray, np.ndarray]:
         """Local rotations of (source, target) standing in their retarget poses."""
         return self.source_pose_r, self.target_pose_r
+
+
+def _fade(value: np.ndarray, full: float, none: float) -> np.ndarray:
+    """1 up to full, 0 from none on, a smooth step in between."""
+    x = np.clip((none - value) / (none - full), 0.0, 1.0)
+    return x * x * (3.0 - 2.0 * x)
+
+
+def _smooth_path(stiff: np.ndarray, step: np.ndarray, weight: np.ndarray, pulled: np.ndarray, loop: bool) -> np.ndarray:
+    """The path o [F, D] with the least  sum stiff (o[t+1] - o[t] - step[t])^2 + sum (weight o[t]^2 - 2 pulled[t] o[t]).
+
+    A tridiagonal system, solved from both ends in one pass. loop ties the last frame to the first.
+    """
+    frames = len(weight)
+    main = weight.copy()
+    main[:-1] += stiff
+    main[1:] += stiff
+    right = pulled.astype(np.float64).copy()
+    right[:-1] -= stiff[:, None] * step
+    right[1:] += stiff[:, None] * step
+    dims = right.shape[1]
+    tie = np.zeros((frames, 1))
+    if loop:
+        tie[0], tie[-1] = 1.0, -1.0
+    rows = np.concatenate([right, tie], axis=1)
+    above = np.empty(frames - 1)
+    main = main.tolist()
+    side = (-stiff).tolist()
+    pivot = main[0]
+    rows[0] /= pivot
+    for t in range(1, frames):
+        above[t - 1] = side[t - 1] / pivot
+        pivot = main[t] - side[t - 1] * above[t - 1]
+        rows[t] = (rows[t] - side[t - 1] * rows[t - 1]) / pivot
+    for t in range(frames - 2, -1, -1):
+        rows[t] -= above[t] * rows[t + 1]
+    path = rows[:, :dims]
+    if loop:  # Sherman-Morrison: one more stiff spring from the last frame to the first
+        spring = 1e4
+        reply = rows[:, dims]
+        gap = path[0] - path[-1]
+        path = path - np.outer(reply, gap) * (spring / (1.0 + spring * (reply[0] - reply[-1])))
+    return path
+
+
+def _ease_knee(start: np.ndarray, middle: np.ndarray, end: np.ndarray, goal: np.ndarray, degrees: float) -> np.ndarray:
+    """The goal, brought nearer to or further from the hip so that reaching it turns the knee by less than `degrees`."""
+    a = np.linalg.norm(middle - start, axis=-1)
+    b = np.linalg.norm(end - middle, axis=-1)
+    product = np.where(a * b > 1e-12, 2.0 * a * b, 1.0)
+    inner = lambda distance: np.arccos(np.clip((a * a + b * b - distance * distance) / product, -1.0, 1.0))
+    way = goal - start
+    reach = np.linalg.norm(way, axis=-1)
+    now = inner(np.linalg.norm(end - start, axis=-1))
+    limit = np.radians(degrees)
+    knee = np.clip(now + limit * np.tanh((inner(reach) - now) / limit), 0.0, np.pi)
+    distance = np.sqrt(np.maximum(a * a + b * b - product * np.cos(knee), 0.0))
+    return start + way * (distance / np.maximum(reach, 1e-12))[..., None]
 
 
 def _two_bone_ik(

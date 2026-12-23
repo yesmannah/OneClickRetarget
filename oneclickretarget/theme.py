@@ -53,6 +53,8 @@ def style_sheet() -> str:
     down_off = _icon("down_disabled", folder, chevron, DISABLED, 3.2)
     return f"""
 QWidget {{ background: {PANEL}; color: {TEXT}; }}
+/* Windows gives these a font of their own, on a Korean one Malgun Gothic */
+QAbstractItemView, QMenu, QMenuBar, QMessageBox, QStatusBar, QToolTip {{ font-family: "Segoe UI"; font-size: 9pt; }}
 QMainWindow, QDialog, QSplitter {{ background: {WINDOW}; }}
 QSplitter::handle {{ background: {WINDOW}; }}
 QSplitter::handle:horizontal {{ width: 4px; }}
@@ -66,14 +68,14 @@ QLabel#listHeader {{ background: {HEADER}; color: {TEXT}; padding: 5px 10px; bor
 
 #details {{ background: {PANEL}; }}
 QToolButton#category {{ background: {HEADER}; color: #e6e6e6; font-weight: 600; border: none; border-bottom: 1px solid {SEPARATOR};
-    padding: 5px 6px; text-align: left; }}
+    padding: 5px 5px; text-align: left; }}
 QToolButton#category:hover {{ background: #3a3a3a; }}
 QToolButton#group {{ background: transparent; color: {TEXT}; border: none; padding: 0px; text-align: left; }}
 QToolButton#group:hover {{ color: #ffffff; }}
 QFrame#row {{ background: {PANEL}; border: none; border-bottom: 1px solid #1b1b1b; }}
 QFrame#row:hover {{ background: #2a2a2a; }}
 
-QLineEdit, QComboBox, QAbstractSpinBox, QPlainTextEdit, QListWidget {{ background: {INPUT}; color: {TEXT}; border: 1px solid {BORDER};
+QLineEdit, QComboBox, QAbstractSpinBox, QTextEdit, QListWidget {{ background: {INPUT}; color: {TEXT}; border: 1px solid {BORDER};
     border-radius: 3px; selection-background-color: {ACCENT}; selection-color: #ffffff; }}
 QLineEdit, QAbstractSpinBox {{ padding: 3px 6px; min-height: 16px; }}
 QLineEdit:hover, QComboBox:hover, QAbstractSpinBox:hover {{ border-color: #5a5a5a; }}
@@ -98,7 +100,7 @@ QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; im
 QCheckBox::indicator:disabled {{ background: #1b1b1b; border-color: #2c2c2c; }}
 QCheckBox::indicator:checked:disabled {{ background: #3a3a3a; border-color: #3a3a3a; image: url({check_off}); }}
 
-QPushButton {{ background: #383838; color: #e0e0e0; border: 1px solid #1a1a1a; border-radius: 4px; padding: 5px 12px; }}
+QPushButton {{ background: #383838; color: #e0e0e0; border: 1px solid #1a1a1a; border-radius: 3px; padding: 5px 12px; }}
 QPushButton:hover {{ background: #4a4a4a; }}
 QPushButton:pressed {{ background: #2a2a2a; }}
 QPushButton:disabled {{ background: #2c2c2c; color: {DISABLED}; }}
@@ -113,7 +115,7 @@ QListWidget::item {{ padding: 7px 10px; border: none; }}
 QListWidget::item:hover {{ background: #2c2c2c; }}
 QListWidget::item:selected {{ background: {ACCENT}; color: #ffffff; }}
 
-QPlainTextEdit {{ background: #1a1a1a; border: 1px solid {SEPARATOR}; border-radius: 0px; padding: 4px; }}
+QTextEdit {{ background: #1a1a1a; border: 1px solid {SEPARATOR}; border-radius: 0px; padding: 4px; }}
 
 QScrollArea {{ border: none; background: {PANEL}; }}
 QScrollBar:vertical {{ background: {WINDOW}; width: 10px; margin: 0; }}
@@ -128,12 +130,43 @@ QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
 QSlider {{ background: transparent; min-height: 18px; }}
 QSlider::groove:horizontal {{ height: 4px; background: #101010; border-radius: 2px; }}
 QSlider::sub-page:horizontal {{ background: #4a4a4a; border-radius: 2px; }}
-QSlider::handle:horizontal {{ background: #e6e6e6; width: 10px; height: 10px; margin: -4px 0; border-radius: 5px; }}
+QSlider::handle:horizontal {{ background: #e6e6e6; width: 10px; height: 10px; margin: -3px 0; border-radius: 5px; }}
 QSlider::handle:horizontal:hover {{ background: #ffffff; }}
 
 QWidget#transport {{ background: #1a1a1a; }}
 QProgressBar {{ background: {INPUT}; border: 1px solid {BORDER}; border-radius: 3px; text-align: center; color: {TEXT}; }}
 QProgressBar::chunk {{ background: {ACCENT}; border-radius: 2px; }}
+
+QToolButton#category, QToolButton#group {{ qproperty-iconSize: 14px 12px; }}
+QWidget#progressPanel {{ background: {PANEL}; }}
+QProgressBar#progressBar {{ background: {INPUT}; border: none; border-radius: 0px; }}
+QProgressBar#progressBar::chunk {{ background: {ACCENT}; border-radius: 0px; }}
+QPushButton#play {{ padding: 0px; border-color: #1a1a1a; }}
+QLabel#note {{ color: {DIM}; font-size: 8pt; }}
+QLabel#panelTitle {{ color: #e6e6e6; font-weight: 600; }}
+QWidget#logHeader {{ background: {HEADER}; border-bottom: 1px solid {SEPARATOR}; }}
+QTextEdit#log {{ background: #1a1a1a; color: {TEXT}; border: none; padding: 4px 6px; font-family: "Segoe UI"; font-size: 9pt; }}
+QPushButton#logClear {{ padding: 1px 8px; min-height: 16px; }}
+
+QWidget#commandBar {{ background: #1c1c1c; border-bottom: 1px solid {SEPARATOR}; }}
+QWidget#commandHead {{ background: transparent; }}
+QToolButton#command {{ background: transparent; color: #d8d8d8; border: 1px solid transparent; border-radius: 3px; padding: 2px 3px; font-size: 10pt; }}
+QToolButton#command:hover {{ background: {HOVER}; }}
+QToolButton#command:pressed {{ background: #2a2a2a; }}
+QToolButton#command:disabled {{ color: {DISABLED}; }}
+QToolButton#commandPrimary {{ background: {ACCENT}; color: #ffffff; border: 1px solid #005bb8; border-radius: 3px; padding: 2px 3px 2px 7px; font-size: 10pt; font-weight: 600; }}
+QToolButton#commandPrimary:hover {{ background: {ACCENT_HOVER}; }}
+QToolButton#commandPrimary:disabled {{ background: #26384d; color: #7c8794; border-color: #1f2d3d; }}
+QLabel#brand {{ color: #f0f0f0; font-size: 12pt; font-weight: 600; }}
+QLabel#tagline {{ color: {DIM}; font-size: 7pt; }}
+
+QWidget#viewHeader {{ background: #1c1c1c; border-bottom: 1px solid {SEPARATOR}; }}
+QLabel#viewTitle {{ color: #e6e6e6; font-weight: 600; padding: 0px 6px; border-bottom: 2px solid {ACCENT}; }}
+QPushButton#toggle {{ background: #2c2c2c; color: #cfcfcf; border: 1px solid #1a1a1a; border-radius: 3px; padding: 3px 8px; }}
+QPushButton#toggle:hover {{ background: #3a3a3a; }}
+QPushButton#toggle:checked {{ background: {ACCENT}; color: #ffffff; border-color: #005bb8; }}
+QPushButton#toggle:checked:hover {{ background: {ACCENT_HOVER}; }}
+QPushButton#toggle:disabled {{ background: #242424; color: {DISABLED}; }}
 """
 
 

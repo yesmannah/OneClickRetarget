@@ -31,6 +31,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-overwrite", action="store_true", help="keep existing files and write numbered copies instead")
     parser.add_argument("--no-extra-bones", action="store_true", help="leave twist bones and other bones outside the chains in their reference pose")
     parser.add_argument("--no-floor-match", action="store_true", help="do not raise or lower the animation to bring the feet to the floor")
+    parser.add_argument("--no-foot-lock", action="store_true", help="let the feet slide where the proportions make them, instead of holding a standing foot still")
     parser.add_argument("--no-key-all-bones", action="store_true", help="write keys only for bones that move")
     parser.add_argument("--no-verify", action="store_true")
     parser.add_argument("--target-location", type=float, nargs=3, metavar=("X", "Y", "Z"), help="move the target in the saved animations (its own units, Y up, +Z forward)")
@@ -71,6 +72,7 @@ def main(argv: list[str] | None = None) -> int:
     options.key_all_bones = not args.no_key_all_bones
     options.move_twist_and_extra_bones = not args.no_extra_bones
     options.keep_feet_on_floor = not args.no_floor_match
+    options.lock_standing_feet = not args.no_foot_lock
     options.verify = not args.no_verify
     if args.target_location or args.target_rotation or args.target_scale:
         options.apply_target_transform = True

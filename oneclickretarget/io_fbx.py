@@ -41,13 +41,33 @@ for number, attempt in enumerate(attempts):
 """
 
 _EXPORT_SCRIPT = r"""
+import os
 import sys
 import bpy
 from mathutils import Matrix
 
-source, destination, fps = sys.argv[sys.argv.index("--") + 1:][:3]
+source, destination, fps, original = (sys.argv[sys.argv.index("--") + 1:] + [""])[:4]
 bpy.ops.wm.read_factory_settings(use_empty=True)
 fps = float(fps)
+# glTF stores roughness and metallic in one picture and renames the pictures, so the materials that went through it do not
+# come back the way they were. The character's own FBX file still has them: they are taken from there.
+own_materials = {}
+if original and os.path.isfile(original):
+    try:
+        bpy.ops.import_scene.fbx(filepath=original, use_anim=False)
+        for material in list(bpy.data.materials):
+            own_materials[material.name] = material
+            material.use_fake_user = True
+        for material in own_materials.values():
+            material.name = "own " + material.name
+        for item in list(bpy.data.objects):
+            bpy.data.objects.remove(item, do_unlink=True)
+        for collection in (bpy.data.meshes, bpy.data.armatures, bpy.data.actions):
+            for item in list(collection):
+                collection.remove(item)
+    except Exception as error:
+        print("The materials could not be read from the original file:", error)
+        own_materials = {}
 bpy.context.scene.render.fps = max(1, round(fps))
 bpy.context.scene.render.fps_base = max(1, round(fps)) / fps
 bpy.ops.import_scene.gltf(filepath=source)
@@ -87,7 +107,41 @@ for armature in [item for item in bpy.data.objects if item.type == "ARMATURE"]:
                 key.co[1] *= multiply
                 key.handle_left[1] *= multiply
                 key.handle_right[1] *= multiply
-bpy.ops.export_scene.fbx(filepath=destination, add_leaf_bones=False, bake_anim=True, bake_anim_use_nla_strips=False,
+if own_materials:
+    replaced = set()
+    for item in bpy.data.objects:
+        if item.type != "MESH":
+            continue
+        for slot in item.material_slots:
+            if slot.material and slot.material.name in own_materials:
+                replaced.add(slot.material)
+                slot.material = own_materials[slot.material.name]
+    for material in replaced:
+        bpy.data.materials.remove(material)
+    for name, material in own_materials.items():
+        material.name = name
+# The pictures are saved inside the FBX file. Every one needs a file name of its own: pictures that came out of a glTF file
+# have none, and the FBX writer embeds only one picture per name.
+taken = set()
+for image in bpy.data.images:
+    try:
+        if image.source != "FILE" or not image.users:
+            continue
+        if image.packed_file is None:
+            if not os.path.isfile(bpy.path.abspath(image.filepath)):
+                continue
+            image.pack()
+        stem, extension = os.path.splitext(os.path.basename(image.filepath.replace("\\", "/")))
+        extension = extension or {"JPEG": ".jpg", "TARGA": ".tga"}.get(image.file_format, ".png")
+        stem = "".join("_" if char in '<>:"/|?*' else char for char in (stem or image.name)) or "texture"
+        name, number = stem, 2
+        while (name + extension).lower() in taken:
+            name, number = f"{stem}_{number}", number + 1
+        taken.add((name + extension).lower())
+        image.filepath_raw = os.path.join(os.path.dirname(destination), name + extension)
+    except Exception as error:
+        print("Texture", image.name, "could not be packed:", error)
+bpy.ops.export_scene.fbx(filepath=destination, path_mode="COPY", embed_textures=True, add_leaf_bones=False, bake_anim=True, bake_anim_use_nla_strips=False,
                          bake_anim_use_all_actions=True, bake_anim_simplify_factor=0.0, bake_anim_force_startend_keying=True)
 """
 
@@ -139,7 +193,7 @@ def find_blender() -> str | None:
         numbers = re.findall(r"\d+", os.path.basename(os.path.dirname(path)))
         return tuple(int(number) for number in numbers)
 
-    # Blender 3.6 first: the version the bundled converter and the other Character Studio tools use
+    # Blender 3.6 first: the version the bundled converter and the other Actorsmith Studio tools use
     candidates = sorted(set(candidates), key=lambda path: (version(path)[:2] == (3, 6), version(path)), reverse=True)
     return candidates[0] if candidates else None
 
@@ -201,8 +255,9 @@ def fbx_to_glb(path: str) -> str:
     return destination
 
 
-def glb_to_fbx(glb_path: str, fbx_path: str, fps: float) -> None:
+def glb_to_fbx(glb_path: str, fbx_path: str, fps: float, original_fbx: str = "") -> None:
+    """original_fbx: the FBX file the character came from, if any; its materials and textures are kept."""
     os.makedirs(os.path.dirname(os.path.abspath(fbx_path)) or ".", exist_ok=True)
-    _run_blender(_EXPORT_SCRIPT, [os.path.abspath(glb_path), os.path.abspath(fbx_path), repr(float(fps))])
+    _run_blender(_EXPORT_SCRIPT, [os.path.abspath(glb_path), os.path.abspath(fbx_path), repr(float(fps)), os.path.abspath(original_fbx) if original_fbx else ""])
     if not os.path.isfile(fbx_path):
         raise FbxError("The FBX converter ran but did not produce a file.")

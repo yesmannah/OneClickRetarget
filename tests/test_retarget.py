@@ -65,7 +65,7 @@ def test_every_animation_follows_the_source():
     assert report.num_verified_animations == 4
     assert len(errors) == 19
     assert report.max_error_degrees < 0.01
-    assert errors["Spine"].ends_only and errors["Head"].ends_only
+    assert errors["Head"].ends_only and errors["Spine"].exact_comparison  # the trunk is measured from its lowest bone to the neck
     assert errors["LeftArm"].exact_comparison and errors["Neck"].exact_comparison  # the neck is bridged to the head
 
 
@@ -100,16 +100,35 @@ def test_metric_reports_an_error_that_was_put_in():
     assert errors["RightArm"].max_degrees == pytest.approx(5.0, abs=0.01)
     assert errors["LeftArm"].max_degrees < 0.01
 
-    # "(ends)" chains: the last spine bone turns 7 degrees more than it should, growing over the clip
-    bone = target.index("Spine2")
+    # the trunk: the character leans 7 degrees more than it should at the end of the clip
+    bone = target.index("Spine")
     spoiled = Animation("spoiled", result.fps, result.t.copy(), result.r.copy(), result.s.copy())
     frames = result.num_frames
     for frame in range(frames):
         spoiled.r[frame, bone] = qmul(spoiled.r[frame, bone], qfrom_axis_angle([0, 0, 1], 7.0 * frame / (frames - 1)))
     report, errors = measure(session, [(wave, target, spoiled)])
-    assert errors["Spine"].ends_only
     assert errors["Spine"].max_degrees == pytest.approx(7.0, abs=0.01)
     assert not report.within_tolerance and "NOT within tolerance" in report.to_string(1.0) and "FAIL Spine" in report.to_string(1.0)
+
+
+def test_a_short_forward_spine_bone_does_not_bend_the_character_over():
+    """Motion capture skeletons have a short spine bone that points far forward. Its angle must not go to a long bone."""
+    session = make_session()
+    source = session.source.skeleton
+    spine = next(pair for pair in session.retargeter.pairs if pair.name == "Spine")
+    # push one spine joint of the source forward and the one above it back: the trunk as a whole stays as it was
+    middle, above = spine.source_bones[-2], spine.source_bones[-1]
+    for t in (source.ref_t[None], *(animation.t for animation in session.source.animations)):
+        t[:, middle] += np.array([0.0, 0.0, 0.25]) * np.linalg.norm(source.ref_t[middle])
+        t[:, above] += np.array([0.0, 0.0, 0.9]) * np.linalg.norm(source.ref_t[above])
+    assert session.build()
+    retargeter = session.retargeter
+    segment = next(pair for pair in retargeter.pairs if pair.name == "Spine").segments[0]
+    for animation in session.source.animations:
+        out = retargeter.retarget(animation.t, animation.r, animation.s)
+        source_line = out["source_pos"][:, segment.source_to] - out["source_pos"][:, segment.source_from]
+        target_line = out["pos"][:, segment.target_to] - out["pos"][:, segment.target_from]
+        assert angle_between(source_line / np.linalg.norm(source_line, axis=1)[:, None], target_line / np.linalg.norm(target_line, axis=1)[:, None]).max() < 0.01
 
 
 def test_chains_with_different_bone_counts_match_at_both_ends():
@@ -122,7 +141,8 @@ def test_chains_with_different_bone_counts_match_at_both_ends():
     for source_bone, target_bone in ((spine.source_bones[0], spine.target_bones[0]), (spine.source_bones[-1], spine.target_bones[-1])):
         source_turn = qmul(out["source_rot"][:, source_bone], qinv(retargeter.source_pose_rot[source_bone]))
         target_turn = qmul(out["rot"][:, target_bone], qinv(retargeter.target_pose_rot[target_bone]))
-        assert qangle(source_turn, target_turn).max() < 1e-4
+        # the trunk is turned a little as one piece so the line to the neck agrees
+        assert qangle(source_turn, target_turn).max() < 1.0
     # the bone in between is somewhere between its neighbours, not a copy of either
     middle = qmul(out["rot"][:, spine.target_bones[1]], qinv(retargeter.target_pose_rot[spine.target_bones[1]]))
     first = qmul(out["source_rot"][:, spine.source_bones[0]], qinv(retargeter.source_pose_rot[spine.source_bones[0]]))
@@ -393,14 +413,92 @@ def test_a_helper_bone_between_ankle_and_toe_does_not_stand_the_target_on_its_to
         assert qangle(out["r"], wanted["r"]).max() < 0.01
 
 
+def _foot_slide(session, animation):
+    """Mean ground speed, in leg lengths per second, of the source's and the target's ankles while the source's stand."""
+    r = session.retargeter
+    out = r.retarget(animation.t, animation.r, animation.s, animation.fps)
+    slides = []
+    for name in ("LeftLeg", "RightLeg"):
+        ankle, own = r.source_chains[name][2], r.target_chains[name][2]
+        path = out["source_pos"][:, ankle] / r.source_leg
+        result = out["pos"][:, own] / (r.source_leg * r.translation_scale)
+        speed = np.linalg.norm(np.diff(path[:, [0, 2]], axis=0), axis=1) * animation.fps
+        own_speed = np.linalg.norm(np.diff(result[:, [0, 2]], axis=0), axis=1) * animation.fps
+        stands = (speed < 0.08) & (path[1:, 1] < path[:, 1].min() + 0.04)
+        slides.append((speed[stands].mean(), own_speed[stands].mean()))
+    return np.array(slides), out
+
+
+def _stepping(session, turn=0.35):
+    """The source standing on its left foot while its hips turn around it and back: with hips of another width the foot slides."""
+    source = session.source.skeleton
+    base = session.source.animations[0]
+    frames = 60
+    t = np.repeat(source.ref_t[None], frames, axis=0).astype(np.float64)
+    r = np.repeat(session.retargeter.source_pose_r[None], frames, axis=0).astype(np.float64)
+    s = np.repeat(source.ref_s[None], frames, axis=0).astype(np.float64)
+    pelvis = session.retargeter.source_pelvis
+    angle = turn * np.sin(np.linspace(0.0, np.pi, frames))
+    yaw = np.stack([np.zeros(frames), np.sin(angle / 2), np.zeros(frames), np.cos(angle / 2)], axis=1)
+    before, rot, _ = forward_kinematics(source, r, t, s)
+    ankle = session.retargeter.source_chains["LeftLeg"][2]
+    from oneclickretarget.mathutil import qinv, qmul, qrot
+    above = int(source.parents[pelvis])
+    parent = rot[:, above] if above >= 0 else np.broadcast_to(source.world_rot, (frames, 4))
+    r[:, pelvis] = qmul(qinv(parent), qmul(yaw, rot[:, pelvis]))
+    after, rot, _ = forward_kinematics(source, r, t, s)
+    t[:, pelvis] += qrot(qinv(parent), before[:, ankle] - after[:, ankle])  # moved so that the ankle stays where it was
+    return type(base)("stand", 30.0, t, r, s)
+
+
+def test_a_standing_foot_stands_still_on_other_proportions():
+    free = make_session("alpha.glb", "gamma.bvh", lock_standing_feet=False)
+    locked = make_session("alpha.glb", "gamma.bvh")
+    motion = _stepping(free)
+    before, _ = _foot_slide(free, motion)
+    after, out = _foot_slide(locked, motion)
+    assert before[0, 0] < 1e-6 and before[0, 1] > 1e-4  # the source's foot stands, the target's slides
+    assert after[0, 1] < 0.35 * before[0, 1]
+    assert out["foot_shift"] > 0.0
+    # nothing jumps: the ankle moves at most a little faster than the body does
+    ankle = out["pos"][:, locked.retargeter.target_chains["LeftLeg"][2]]
+    assert np.abs(np.diff(ankle, n=2, axis=0)).max() < 0.01 * locked.retargeter.source_leg * locked.retargeter.translation_scale
+
+
+def test_a_locked_foot_does_not_snap_the_knee():
+    from oneclickretarget.retarget import _ease_knee
+
+    # a nearly straight leg, 1 m long, asked to come 3 cm shorter: exactly that would bend the knee by some 25 degrees
+    hip, knee, ankle = np.array([[0.0, 1.0, 0.0]]), np.array([[0.0, 0.5, 0.01]]), np.array([[0.0, 0.0, 0.0]])
+    bend = lambda end: np.degrees(np.arccos((0.5002 - np.linalg.norm(end - hip) ** 2) / 0.5002))
+    goal = _ease_knee(hip, knee, ankle, ankle + [[0.0, 0.03, 0.0]], 6.0)
+    assert abs(bend(goal) - bend(ankle)) < 7.0
+    # a bent leg has room and reaches the goal
+    knee = np.array([[0.0, 0.7, 0.4]])
+    ankle = np.array([[0.0, 0.4, 0.0]])
+    goal = _ease_knee(hip, knee, ankle, ankle + [[0.01, 0.0, 0.0]], 6.0)
+    assert np.linalg.norm(goal - ankle - [[0.01, 0.0, 0.0]]) < 0.001
+
+
+def test_a_loop_stays_a_loop_with_locked_feet():
+    session = make_session("alpha.glb", "gamma.bvh")
+    motion = _stepping(session)  # ends in the pose it starts with
+    out = session.retargeter.retarget(motion.t, motion.r, motion.s, motion.fps)
+    assert out["foot_shift"] > 0.0
+    assert np.abs(np.abs(np.sum(out["r"][0] * out["r"][-1], axis=-1)) - 1.0).max() < 1e-6
+
+
 def test_floor_match_puts_the_feet_as_close_to_the_floor_as_the_source():
-    session = make_session()
+    session = make_session(lock_standing_feet=False)
     retargeter = session.retargeter
     walk = session.source.animations[0]
     out = retargeter.retarget(walk.t, walk.r, walk.s)
-    source_gap = (out["source_pos"][:, retargeter.source_feet, 1] - retargeter.source_stand).min()
-    target_gap = (out["pos"][:, retargeter.target_feet, 1] - retargeter.target_stand).min()
-    assert target_gap == pytest.approx(source_gap * retargeter.translation_scale, abs=1e-6)
+    source_gap = (out["source_pos"][:, retargeter.source_feet, 1] - retargeter.source_stand).min(axis=1)
+    target_gap = (out["pos"][:, retargeter.target_feet, 1] - retargeter.target_stand).min(axis=1)
+    # the frames in which the source stands decide, not its single lowest one: three of four are at or above its height
+    standing = source_gap <= source_gap.min() + 0.02 * retargeter.source_leg
+    above = target_gap - source_gap * retargeter.translation_scale
+    assert np.percentile(above[standing], 25.0) == pytest.approx(0.0, abs=1e-6)
     assert out["floor_shift"] != 0.0
     off = make_session(keep_feet_on_floor=False)
     assert off.retargeter.retarget(walk.t, walk.r, walk.s)["floor_shift"] == 0.0

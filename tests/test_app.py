@@ -158,13 +158,14 @@ def test_animations_from_the_source_folder(window, tmp_path):
     try:
         window.load(0, str(folder / "Walk.glb"))
         # every other character file of the folder is listed at once, greyed and with a gauge, before it is read
-        assert window.current is None
+        # the only animation of the file itself is selected right away; the ones of the folder are not
+        assert window.current is not None and window.current.name == "Walk"
         assert [window.animation_list.item(row).text() for row in range(window.animation_list.count())] == ["Walk", "other_character", "take_002", "take_003"]
         for row in (1, 2, 3):
             item = window.animation_list.item(row)
             assert not item.flags() & QtCore.Qt.ItemFlag.ItemIsSelectable
             assert window.animation_list.itemWidget(item).findChild(QtWidgets.QProgressBar) is not None
-        assert window.selected_animations() == [] and not window.load_gauge.isVisibleTo(window) and window.left_panel.isEnabled()
+        assert [animation.name for animation in window.selected_animations()] == ["Walk"] and window.progress_panel.label.text() == "Ready" and all(part.isEnabled() for part in window.inputs)
         deadline = time.time() + 30.0
         while window._scan is not None and time.time() < deadline:
             QtWidgets.QApplication.processEvents()

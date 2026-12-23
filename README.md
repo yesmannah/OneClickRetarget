@@ -33,7 +33,7 @@ To try it straight away, load `samples/alpha.glb` as the source and `samples/bet
 
 ## Usage
 
-1. **Source Character** and **Target Character** (category *Characters*, top left): press **...** for each, or drop files on the window (the first becomes the source, the second the target). If they ended up the wrong way round, press **Swap Source / Target**. The **✕** button next to a file removes that character from the window again (the file is not touched).
+1. **Source Character** and **Target Character** (category *Characters*, top left): press **...** for each, or drop files on the window (the first becomes the source, the second the target). If they ended up the wrong way round, press **Swap Source / Target** in the top bar. The **✕** button next to a file removes that character from the window again (the file is not touched).
 2. The preview shows both characters side by side, source on the left, target on the right. The source stands in its own **reference pose**, and the target is automatically put into **the same pose** (if the source is in an A-pose, a target modelled in a T-pose becomes an A-pose too).
 3. The list on the left shows **only the animations of the source**. After loading, both characters stand in their reference pose and nothing plays. Click an animation and the source plays it while the target follows live. The search box above the list narrows it down (hidden animations are not retargeted). With **Animations From Folder** on (category Characters, on by default), the other files in the source's folder that have the same bones are listed at once as greyed rows and read in the background one after the other; the row of the file that is being read shows a small gauge at its right end and becomes a normal animation when the file is done; files with other bones, without animation or with a single pose are left out and named in the log. An FBX takes a few seconds per file the first time (Blender), later loads come from the cache. The source and the target are read on a worker thread as well: the window keeps drawing, the panel on the left is locked and a gauge under the status line runs until the character is there. No file format reports real progress, so every gauge shows the time passed against the time files of that size took before, and waits at 95 % until the file is really done. **Add Files...** loads more animations for the source from other files that use the same bone names (one BVH or FBX per animation, for example).
 4. Select the animations to save (Ctrl or Shift for several, Ctrl+A for all) and press **Retarget N Animations...**
@@ -45,7 +45,11 @@ About the preview:
 - Left drag orbits, right drag pans, the wheel zooms, a double click resets the view.
 - `Source Transform`, `Target Transform`: move, rotate or scale the two characters in the preview. This does not affect the saved animations. (Location is in source character heights, rotation in degrees.) Drag a number field left or right to change its value, as in Unreal (hold Ctrl for fine steps); a plain click lets you type.
 - `Stay in Place` (off by default) keeps animations that walk away in view. It does not affect the saved animations.
-- **Reference Pose**, next to Play / Pause, stops the animation and stands both characters in their reference pose again; the selection for retargeting stays.
+- The **viewport header** turns Mesh, Bones, Grid, Trail (the way of the hips on the ground) and Follow (the camera walks along) on and off and shows 1 to 4 views at once. Click a view's name at its bottom left to change it (Perspective, Top, Front, Side...); double click a view to show it big, and again to go back.
+- The **playback bar** has first / last frame, one frame back / on, playing backwards, speed and Loop. Keys: Space play / pause, ← → one frame, Home / End.
+- **Ctrl+Z** undoes a change of a setting (transform, bones picked by hand, options), **Ctrl+Shift+Z** or **Ctrl+Y** redoes it. Bone picks are forgotten when another character is loaded. Saved files are not part of it.
+- **↺ Reset** starts again: *Options Only* puts every setting on the left back to its default (Ctrl+Z brings yours back), *Characters Only* empties the source and the target, *Everything* does both. No file is deleted.
+- **Reference Pose**, in the playback bar, stops the animation and stands both characters in their reference pose again; the selection for retargeting stays.
 - `Bones` draws the skeletons as lines (source orange, target blue). Characters without a mesh (BVH) are always drawn this way.
 - `Mesh` shows or hides the meshes (glTF and FBX characters).
 - **Source Transform** and **Target Transform** (category Preview) move, turn and scale a character in the view. With **Save Target Transform** on, the saved animations hold the target as its Target Transform shows it: moved, turned and scaled as a whole, written on the root bone (command line: `--target-location X Y Z`, `--target-rotation X Y Z`, `--target-scale S`, in the target's own units, Y up, +Z forward). After saving, the file is read back and every bone is checked to be where the transform puts it. In an FBX the scale ends up in the bone lengths and the mesh, in a BVH as position keys on every joint, in a GLB as a scale on the root. The source is never saved, so the Source Transform is for viewing only. Not in the Unreal plugin.
@@ -79,6 +83,7 @@ An end bone (hand, foot, chest, head) has to be below its start bone in the hier
 | Enable IK | off | IK pass that matches hand and foot positions. Bone directions match less well when on |
 | Key All Bones | on | Write keys for bones that do not move too |
 | Keep Feet On Floor | on | Each animation is raised or lowered as a whole until the target's feet come as close to the floor as the source's feet do. Feet differ in height and soles in thickness, which would otherwise leave the target hovering or sunk in by a few centimetres. Skipped when IK is on. Not in the Unreal plugin; `--no-floor-match` turns it off. |
+| Lock Standing Feet | on | While a foot of the source stands still, the target's foot stands still too, at the same height above the floor. Legs and hips of other proportions would otherwise make it slide by some centimetres. Thighs and shins bend a little for it, which the report tells separately and does not count as an error. Skipped when IK is on. Not in the Unreal plugin; `--no-foot-lock` turns it off. |
 | Move Twist And Extra Bones | on | Twist bones and other bones below the pelvis that are in no chain follow the source bone of the same name. Not in the Unreal plugin (there they keep their reference pose); `--no-extra-bones` on the command line |
 | Overwrite Existing | on | Replace the results of an earlier run. Off: existing files are kept and the new ones get a number (`Walk_RTG_1.glb`) |
 | Verify | on | Read the exported files back and measure the error |
@@ -92,6 +97,7 @@ An end bone (hand, foot, chest, head) has to be below its start bone in the hier
 | --- | --- | --- | --- |
 | glTF `.glb` / `.gltf` | yes | yes (`.glb`) | Skeleton, all animations, meshes for display. Writing keeps the target file as it is (meshes, materials, skin) and replaces only its animations |
 | BVH `.bvh` | yes | yes | Skeleton and one animation per file, no mesh |
+| Motion `.motion.npz` | yes | no | The skeleton-motion format shared by the Actorsmith Studio tools (Vivo VideoMocap writes it, Lissom Motion Refine cleans it): one skeleton, one animation, no mesh. Its Z-up world in metres is turned to Y-up; the file name is the animation's name. Read by `oneclickretarget/io_motion.py` |
 | FBX `.fbx` | through Blender | through Blender | Uses [Blender](https://www.blender.org): the copy in the program's `fbx_converter` folder, or an installed one. The program starts it in the background to convert FBX to glTF when reading and glTF to FBX when writing. The first load of a file takes a few seconds; conversions are cached |
 
 Any target can be written in any format, whatever it was loaded from.
@@ -262,7 +268,7 @@ print(report.to_string(session.options.tolerance_degrees))
 5. For every frame, each source bone's world space rotation since its retarget pose is applied to the matching target bone. Chains with equal bone counts copy bone by bone; others take the rotation at the same relative position along the chain. The pelvis moves like the source's, scaled by leg length. With `Enable IK`, arms and legs are then solved onto their goals.
 6. The result is written, read back, and the difference in bone directions between source and result is measured.
 
-Code map: `characterizer.py` (step 2), `retarget.py` (steps 3 to 5), `verify.py` (step 6), `io_gltf.py` / `io_bvh.py` / `io_fbx.py` (files), `session.py` (the whole job), `app.py` and `viewport.py` (window), `cli.py` (command line).
+Code map: `characterizer.py` (step 2), `retarget.py` (steps 3 to 5), `verify.py` (step 6), `io_gltf.py` / `io_bvh.py` / `io_fbx.py` / `io_motion.py` (files), `session.py` (the whole job), `app.py` and `viewport.py` (window), `cli.py` (command line).
 
 ## Development
 

@@ -10,12 +10,13 @@ from .io_bvh import export_bvh, load_bvh
 from .io_fbx import fbx_to_glb, glb_to_fbx
 from .io_gltf import _read_accessor as read_accessor
 from .io_gltf import export_gltf, load_gltf
+from .io_motion import is_motion_file, load_motion
 from .mathutil import qfrom_axis_angle, qmul, qrot, qto_matrix
 from .skeleton import Animation, Character, forward_kinematics
 
-READ_EXTENSIONS = (".glb", ".gltf", ".vrm", ".bvh", ".fbx")
+READ_EXTENSIONS = (".glb", ".gltf", ".vrm", ".bvh", ".fbx", ".npz")
 WRITE_FORMATS = ("glb", "bvh", "fbx")
-FILE_FILTER = "Characters and animations (*.glb *.gltf *.vrm *.bvh *.fbx);;All files (*)"
+FILE_FILTER = "Characters and animations (*.glb *.gltf *.vrm *.bvh *.fbx *.motion.npz);;All files (*)"
 
 
 class FormatError(Exception):
@@ -28,6 +29,8 @@ def load_character(path: str) -> Character:
         character = load_gltf(path)
     elif extension == ".bvh":
         character = load_bvh(path)
+    elif is_motion_file(path):  # *.motion.npz, the format the Actorsmith Studio tools share
+        character = load_motion(path)
     elif extension == ".fbx":
         character = load_gltf(fbx_to_glb(path))
         character.path = path
@@ -38,7 +41,7 @@ def load_character(path: str) -> Character:
             character.animations[0].name = character.name
         character.notes.append("FBX file: converted to glTF first.")
     else:
-        raise FormatError(f"'{extension}' files are not supported. Use .glb, .gltf, .vrm, .bvh or .fbx.")
+        raise FormatError(f"'{extension}' files are not supported. Use .glb, .gltf, .vrm, .bvh, .fbx or .motion.npz.")
     _fix_up_axis(character)
     return character
 
@@ -126,7 +129,7 @@ def _stand_reference_pose_upright(character: Character, upright: np.ndarray) -> 
 
 
 def default_write_format(character: Character) -> str:
-    return {"gltf": "glb", "bvh": "bvh", "fbx": "fbx"}.get(character.format, "glb")
+    return {"gltf": "glb", "bvh": "bvh", "fbx": "fbx", "motion": "bvh"}.get(character.format, "glb")
 
 
 def safe_file_name(name: str) -> str:
@@ -157,5 +160,5 @@ def export_animation(
         with tempfile.TemporaryDirectory() as temp:
             glb_path = os.path.join(temp, "retargeted.glb")
             export_gltf(character, [animation], glb_path, key_all_bones)
-            glb_to_fbx(glb_path, path, animation.fps)
+            glb_to_fbx(glb_path, path, animation.fps, character.path if character.format == "fbx" else "")
     return path

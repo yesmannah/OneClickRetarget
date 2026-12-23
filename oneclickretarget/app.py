@@ -1,6 +1,7 @@
 """The One Click Retarget window."""
 from __future__ import annotations
 
+import math
 import os
 import sys
 import queue
@@ -10,8 +11,32 @@ import traceback
 from dataclasses import fields
 
 import numpy as np
-from PySide6.QtCore import QEvent, QItemSelectionModel, QObject, QPointF, QRectF, QSettings, Qt, QTimer
-from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QTextCharFormat, QTextCursor
+from PySide6.QtCore import (
+    QEvent,
+    QItemSelectionModel,
+    QObject,
+    QPointF,
+    QRect,
+    QRectF,
+    QSettings,
+    QSize,
+    Qt,
+    QTimer,
+)
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QIcon,
+    QKeySequence,
+    QPainter,
+    QPen,
+    QPixmap,
+    QPolygonF,
+    QShortcut,
+    QTextBlockFormat,
+    QTextCharFormat,
+    QTextCursor,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QAbstractSpinBox,
@@ -30,8 +55,9 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
+    QMessageBox,
     QMainWindow,
-    QPlainTextEdit,
     QProgressBar,
     QProgressDialog,
     QPushButton,
@@ -40,17 +66,23 @@ from PySide6.QtWidgets import (
     QSlider,
     QSpinBox,
     QSplitter,
+    QStyle,
+    QStyleOptionSlider,
+    QTextEdit,
     QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
-from . import __version__, theme
+from . import __version__, bar_icons, studio_link, theme
 from .characterizer import MANUAL_BONE_LABELS, ManualBones, manual_bones_from_definition
 from .formats import FILE_FILTER, READ_EXTENSIONS, WRITE_FORMATS, default_write_format, load_character
+from .history import History
 from .io_fbx import fbx_is_cached, find_blender
+from .retarget import Options
 from .session import Session, add_animation_file, read_animation_file, rest_height, sibling_files
 from .skeleton import Animation, Character, forward_kinematics
+from .viewport import LAYOUTS as VIEW_LAYOUTS
 from .viewport import Viewport, configure_surface_format
 
 NONE_LABEL = "(none)"
@@ -105,10 +137,219 @@ class DragSpinBox(QDoubleSpinBox):
         self.lineEdit().installEventFilter(self.drag_filter)
 
 
+def bar_icon(kind: str, primary: bool = False) -> QIcon:
+    """One of the top bar's icons (bar_icons.py), the same in every program."""
+    icon = QIcon()
+    for mode, colour in ((QIcon.Mode.Normal, "#ffffff" if primary else "#d8d8d8"),
+                         (QIcon.Mode.Disabled, "#7c8794" if primary else "#5a5a5a")):
+        for scale in (1, 1.25, 1.5, 1.75, 2, 3):
+            pixmap = QPixmap()
+            pixmap.loadFromData(bar_icons.png(kind, round(18 * scale), colour, gap=round(4 * scale)))
+            pixmap.setDevicePixelRatio(scale)
+            icon.addPixmap(pixmap, mode)
+    return icon
+
+
+SPEEDS = [("0.1x", 0.1), ("0.25x", 0.25), ("0.5x", 0.5), ("1x", 1.0), ("2x", 2.0)]
+
+
+def transport_icon(kind: str, size: int = 32) -> QIcon:
+    """White playback icons drawn as shapes (the ⏮ ⏭ characters come out as coloured emoji on Windows)."""
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor("#ececec"))
+    u = size / 32.0
+
+    def triangle(x0, x1):  # pointing from x0 to x1
+        painter.drawPolygon(QPolygonF([QPointF(x0 * u, 8 * u), QPointF(x0 * u, 24 * u), QPointF(x1 * u, 16 * u)]))
+
+    if kind == "play":
+        triangle(11, 24)
+    elif kind == "reverse":
+        triangle(21, 8)
+    elif kind == "pause":
+        painter.drawRect(QRectF(10 * u, 8 * u, 4 * u, 16 * u))
+        painter.drawRect(QRectF(18 * u, 8 * u, 4 * u, 16 * u))
+    elif kind == "back":
+        triangle(19, 9)
+        painter.drawRect(QRectF(21 * u, 8 * u, 2.5 * u, 16 * u))
+    elif kind == "next":
+        painter.drawRect(QRectF(8.5 * u, 8 * u, 2.5 * u, 16 * u))
+        triangle(13, 23)
+    elif kind == "first":
+        painter.drawRect(QRectF(8 * u, 8 * u, 3 * u, 16 * u))
+        triangle(23, 11)
+    elif kind == "last":
+        triangle(9, 21)
+        painter.drawRect(QRectF(21 * u, 8 * u, 3 * u, 16 * u))
+    painter.end()
+    return QIcon(pixmap)
+
+
+def fold_icon(shown: bool) -> QIcon:
+    """The arrow of a header that folds what is under it, as in the other programs."""
+    pixmap = QPixmap(56, 48)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor("#c8c8c8"))
+    corners = ((10, 15), (38, 15), (24, 35)) if shown else ((15, 10), (15, 38), (35, 24))
+    painter.drawPolygon(QPolygonF([QPointF(x, y) for x, y in corners]))
+    painter.end()
+    return QIcon(pixmap)
+
+
+class TimelineSlider(QSlider):
+    """A slider that jumps to where the groove is clicked (and can be dragged from there)."""
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self.maximum() > self.minimum():
+            option = QStyleOptionSlider()
+            self.initStyleOption(option)
+            handle = self.style().subControlRect(QStyle.ComplexControl.CC_Slider, option, QStyle.SubControl.SC_SliderHandle, self)
+            if not handle.contains(event.position().toPoint()):
+                groove = self.style().subControlRect(QStyle.ComplexControl.CC_Slider, option, QStyle.SubControl.SC_SliderGroove, self)
+                span = max(groove.width() - handle.width(), 1)
+                x = int(event.position().x()) - groove.x() - handle.width() // 2
+                value = QStyle.sliderValueFromPosition(self.minimum(), self.maximum(), x, span)
+                self.setValue(value)
+                self.sliderMoved.emit(value)
+        super().mousePressEvent(event)
+
+
+def toggle(text: str, checked: bool, tip: str, slot) -> QPushButton:
+    button = QPushButton(text)
+    button.setObjectName("toggle")
+    button.setCheckable(True)
+    button.setChecked(checked)
+    button.setToolTip(tip)
+    button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+    button.toggled.connect(slot)
+    return button
+
+
+class ProgressPanel(QWidget):
+    """What the program is doing, above the log: a header with the percentage, two lines of text and a bar.
+    It looks the same in Vivo VideoMocap, Lissom Motion Refine, Rigsmith AutoRig and One Click Retarget."""
+
+    COLOURS = {"ready": "#808080", "busy": "#9cc8ff", "ok": "#5ec26a", "error": "#ff6b6b"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setObjectName("progressPanel")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        self.setFixedHeight(90)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 10)
+        layout.setSpacing(6)
+        head = QWidget()
+        head.setObjectName("logHeader")
+        head.setFixedHeight(28)
+        row = QHBoxLayout(head)
+        row.setContentsMargins(12, 0, 12, 0)
+        title = QLabel("Progress")
+        title.setObjectName("panelTitle")
+        self.percent = QLabel("")
+        self.percent.setObjectName("dim")
+        row.addWidget(title)
+        row.addStretch(1)
+        row.addWidget(self.percent)
+        layout.addWidget(head)
+        self.label = QLabel()
+        self.label.setWordWrap(True)  # a long step name must never make the window wider
+        self.label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self.label.setContentsMargins(12, 0, 12, 0)
+        layout.addWidget(self.label, 1)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 1000)
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(8)
+        self.bar.setObjectName("progressBar")
+        self.bar.valueChanged.connect(lambda v: self.percent.setText(f"{v // 10}%" if v > 0 else ""))
+        holder = QHBoxLayout()
+        holder.setContentsMargins(12, 0, 12, 0)
+        holder.addWidget(self.bar)
+        layout.addLayout(holder)
+        self.say("Ready", "ready")
+
+    def say(self, text: str, kind: str = "busy") -> None:
+        self.label.setText(text)
+        self.label.setStyleSheet(f"color: {self.COLOURS[kind]};")
+
+
+class LogPanel(QWidget):
+    """The log under the left panel: a header that folds it, a Clear button, and one line per message with its time.
+    It looks the same in Vivo VideoMocap, Lissom Motion Refine, Rigsmith AutoRig and One Click Retarget."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        head = QWidget()
+        head.setObjectName("logHeader")
+        head.setFixedHeight(28)
+        row = QHBoxLayout(head)
+        row.setContentsMargins(0, 0, 8, 0)
+        row.setSpacing(0)
+        self.header = QToolButton()
+        self.header.setObjectName("category")
+        self.header.setText("Log")
+        self.header.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.header.setCheckable(True)
+        self.header.setChecked(True)
+        self.header.setIcon(fold_icon(True))
+        self.header.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.header.toggled.connect(self._fold)
+        row.addWidget(self.header, 1)
+        clear = QPushButton("Clear")
+        clear.setObjectName("logClear")
+        clear.setToolTip("Empties the log")
+        row.addWidget(clear)
+        layout.addWidget(head)
+        self.text = QTextEdit()
+        self.text.setObjectName("log")
+        self.text.setReadOnly(True)
+        self.text.setMinimumHeight(90)
+        self.text.setUndoRedoEnabled(False)
+        self.text.document().setMaximumBlockCount(3000)
+        self.text.document().setDocumentMargin(4)
+        self.text.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        clear.clicked.connect(self.text.clear)
+        layout.addWidget(self.text, 1)
+
+    def _fold(self, shown: bool) -> None:
+        self.header.setIcon(fold_icon(shown))
+        self.text.setVisible(shown)
+        self.setMaximumHeight(16777215 if shown else 28)
+
+    def add(self, line: str, style: QTextCharFormat) -> None:
+        cursor = self.text.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        if not self.text.document().isEmpty():
+            cursor.insertBlock()
+        # lines as far apart as in the two programs made with Tk, which round the font's height up to whole pixels
+        font, scale = self.text.fontMetrics(), self.text.devicePixelRatioF()
+        height = (math.ceil(font.ascent() * scale) + math.ceil(font.descent() * scale)) / scale
+        lines = QTextBlockFormat()
+        lines.setLineHeight(height, QTextBlockFormat.LineHeightTypes.FixedHeight.value)
+        cursor.setBlockFormat(lines)
+        dim = QTextCharFormat()
+        dim.setForeground(QColor("#5a5a5a"))
+        cursor.insertText(time.strftime("[%H:%M:%S] "), dim)
+        cursor.insertText(line, style)
+        self.text.setTextCursor(cursor)
+        self.text.ensureCursorVisible()
+
+
 class Category(QWidget):
     """One collapsible category of the details panel: a header bar and rows of 'name | value'."""
 
-    NAME_WIDTH = 190
+    NAME_WIDTH = 170
 
     def __init__(self, title: str) -> None:
         super().__init__()
@@ -118,8 +359,9 @@ class Category(QWidget):
         self.header = QToolButton()
         self.header.setObjectName("category")
         self.header.setText(title)
+        self.header.setFixedHeight(28)
         self.header.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.header.setArrowType(Qt.ArrowType.DownArrow)
+        self.header.setIcon(fold_icon(True))
         self.header.setCheckable(True)
         self.header.setChecked(True)
         self.header.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -132,7 +374,7 @@ class Category(QWidget):
         outer.addWidget(self.body)
 
     def _toggled(self, expanded: bool) -> None:
-        self.header.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
+        self.header.setIcon(fold_icon(expanded))
         self.body.setVisible(expanded)
 
     def add_row(self, name: str | QWidget, value: QWidget | QLayout | None, tip: str = "", indent: int = 0, stretch: bool = False) -> QFrame:
@@ -163,12 +405,12 @@ class Category(QWidget):
         button.setObjectName("group")
         button.setText(title)
         button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        button.setArrowType(Qt.ArrowType.RightArrow)
+        button.setIcon(fold_icon(False))
         button.setCheckable(True)
         members: list[QFrame] = []
 
         def toggled(expanded: bool) -> None:
-            button.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
+            button.setIcon(fold_icon(expanded))
             for member in members:
                 member.setVisible(expanded)
 
@@ -177,6 +419,17 @@ class Category(QWidget):
         row.layout().setContentsMargins(6, 2, 10, 2)
         button.setFixedWidth(self.NAME_WIDTH + 16)
         return members
+
+
+class HistoryKeys(QObject):
+    """Lets Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y through a number field to the window."""
+
+    def eventFilter(self, watched, event) -> bool:
+        if event.type() == QEvent.Type.ShortcutOverride and event.modifiers() & Qt.KeyboardModifier.ControlModifier \
+                and event.key() in (Qt.Key.Key_Z, Qt.Key.Key_Y):
+            event.ignore()
+            return True
+        return False
 
 
 class BonePanel(Category):
@@ -251,6 +504,19 @@ class BonePanel(Category):
             text = combo.currentText()
             setattr(bones, key, "" if text == NONE_LABEL else text)
         return bones
+
+    def picks(self) -> tuple:
+        """The switch and the bones chosen, for undo. While the switch is off the bones do not count."""
+        on = self.enabled_box.isChecked()
+        return (on, *(combo.currentText() for combo in self.combos.values())) if on else (False,)
+
+    def set_picks(self, picks: tuple) -> None:
+        self._loading = True
+        self.enabled_box.setChecked(picks[0])
+        for combo, text in zip(self.combos.values(), picks[1:]):
+            combo.setCurrentIndex(max(combo.findText(text), 0))
+        self._set_rows_enabled(picks[0])
+        self._loading = False
 
     def _toggled(self, checked: bool) -> None:
         self._set_rows_enabled(checked)
@@ -385,6 +651,242 @@ class LoadClock:
 
 
 class MainWindow(QMainWindow):
+    def build_command_bar(self) -> QWidget:
+        """Icon, name, tagline and the main actions across the top of the window, as in the other programs."""
+        bar = QWidget()
+        bar.setObjectName("commandBar")
+        bar.setFixedHeight(43)  # 42 and the line under it, as in every program
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(0, 0, 10, 0)
+        layout.setSpacing(4)
+        head = QWidget()  # as wide in every program, so that the buttons start at the same place
+        head.setObjectName("commandHead")
+        head.setMinimumWidth(345)
+        head_layout = QHBoxLayout(head)
+        head_layout.setContentsMargins(10, 0, 8, 0)
+        head_layout.setSpacing(8)
+        icon = QLabel()
+        icon.setPixmap(QIcon(os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "icon.png")).pixmap(26, 26))
+        head_layout.addWidget(icon)
+        brand = QLabel("One Click Retarget")
+        brand.setObjectName("brand")
+        head_layout.addWidget(brand)
+        tagline = QLabel("Motion → Character · Any skeleton")
+        tagline.setObjectName("tagline")
+        head_layout.addWidget(tagline)
+        head_layout.addStretch(1)
+        layout.addWidget(head)
+
+        def command(text: str, tip: str, slot, primary: bool = False) -> QToolButton:
+            kind, _, text = text.partition("  ")
+            button = QToolButton()
+            button.setIcon(bar_icon(kind, primary))
+            button.setIconSize(QSize(22, 18))
+            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            button.setObjectName("commandPrimary" if primary else "command")
+            button.setText(text)
+            button.setToolTip(tip)
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            button.clicked.connect(lambda _checked=False: slot())
+            layout.addWidget(button)
+            return button
+
+        command("open  Open Source", "Pick the source: the character or motion file with the animations.", lambda: self.browse_character(0))
+        command("open  Open Target", "Pick the target: the character that gets the animations.", lambda: self.browse_character(1))
+        self.export_button = command("play  Retarget", "Retarget the animations selected in the list and save them.", self.export, primary=True)
+        command("swap  Swap Source / Target", "Makes the source the target, and the target the source.", self.swap)
+        command("folder  Output Folder", "Open the folder the retargeted files were saved to.", self.open_output_folder)
+        self.reset_button = command("reset  Reset…", "Start again: the options back to their defaults, both characters removed from the window, or everything. Nothing on disk is deleted.", self.show_reset_menu)
+        layout.addStretch(1)
+        return bar
+
+    def _view_header(self, title: str, widgets: list[QWidget]) -> QWidget:
+        header = QWidget()
+        header.setObjectName("viewHeader")
+        header.setFixedHeight(34)  # as in every program
+        layout = QHBoxLayout(header)
+        layout.setContentsMargins(8, 0, 8, 0)
+        layout.setSpacing(4)
+        label = QLabel(title)
+        label.setObjectName("viewTitle")
+        layout.addWidget(label)
+        layout.addSpacing(8)
+        for widget in widgets:
+            if widget is None:
+                layout.addStretch(1)
+            else:
+                layout.addWidget(widget)
+        return header
+
+    def _build_view_header(self) -> QWidget:
+        """What the preview shows, in the same order as in the other programs."""
+        self.mesh_box = toggle("Mesh", True, "Draw the characters' meshes, when their files have one.", self.view_changed)
+        self.bones_box = toggle("Bones", True, "Draw the skeletons as lines (source orange, target blue).", self.view_changed)
+        self.grid_box = toggle("Grid", True, "Ground grid.", self.view_changed)
+        self.trail_box = toggle("Trail", True, "Path of the hips on the ground (bright part: already played). Not shown with Stay in Place.", self.view_changed)
+        self.follow_box = toggle("Follow", self.settings.value("view_follow", "false") == "true",
+                                 "Camera moves with the characters when they walk. Off: the camera stays where you put it.", self.view_changed)
+        self.view_layout = QComboBox()
+        for key, (label, _) in VIEW_LAYOUTS.items():
+            self.view_layout.addItem(label, key)
+            self.viewport.set_view_kinds(key, self.settings.value(f"view_kinds/{key}", None))
+        self.view_layout.setCurrentIndex(max(self.view_layout.findData(self.settings.value("view_layout", "1")), 0))
+        self.view_layout.setToolTip("Several views at once (Perspective, Top, Side, Bottom...). Click a view's name (bottom left) "
+                                    "to change it; double click a view to show it big, double click again to go back. "
+                                    "Flat views: drag to move, wheel to zoom.")
+        self.view_layout.setMinimumWidth(90)  # gives way when the window is narrow
+        self.view_layout.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.view_layout.currentIndexChanged.connect(self.view_changed)
+        reset = QPushButton("Reset View")
+        reset.setObjectName("toggle")
+        reset.clicked.connect(lambda: self.viewport.reset_camera())
+        return self._view_header("3D Viewport", [self.mesh_box, self.bones_box, self.grid_box, self.trail_box, self.follow_box,
+                                                 self.view_layout, None, reset])
+
+    def save_views(self) -> None:
+        """Remember which view each pane of each layout shows."""
+        for key in VIEW_LAYOUTS:
+            self.settings.setValue(f"view_kinds/{key}", self.viewport.view_kinds(key))
+
+    def camera_changed(self) -> None:
+        # the axis gizmo belongs to the orbit camera: shown when that is the only view
+        self.gizmo.setVisible(self.viewport.shows_perspective_only())
+        self.gizmo.update()
+
+    def _transport_button(self, icon: str, tip: str, slot) -> QPushButton:
+        button = QPushButton()
+        button.setIcon(transport_icon(icon, 60))
+        button.setIconSize(QSize(20, 20))
+        button.setObjectName("play")
+        button.setFixedSize(40, 26)
+        button.setToolTip(tip)
+        button.clicked.connect(slot)
+        return button
+
+    def _build_shortcuts(self) -> None:
+        for key, slot in ((Qt.Key.Key_Space, lambda: self.toggle_play(self.direction)), (Qt.Key.Key_Left, lambda: self.step(-1)), (Qt.Key.Key_Right, lambda: self.step(1)),
+                          (Qt.Key.Key_Home, lambda: self.seek(0)), (Qt.Key.Key_End, lambda: self.seek(10 ** 9))):
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+            shortcut.activated.connect(slot)
+        # undo / redo of the settings; in a number field too, whose own undo knows only what was typed there
+        for key, slot in (("Ctrl+Z", self.undo), ("Ctrl+Shift+Z", self.redo), ("Ctrl+Y", self.redo)):
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+            shortcut.activated.connect(slot)
+        self._history_keys = HistoryKeys(self)
+        for spin in self.findChildren(QAbstractSpinBox):
+            spin.installEventFilter(self._history_keys)
+            spin.lineEdit().installEventFilter(self._history_keys)
+
+    # ---------------------------------------------------------------- undo / redo of the settings
+    def _build_history(self) -> None:
+        self.history = History(self._settings_now, self._settings_back, lambda: QApplication.mouseButtons() != Qt.MouseButton.NoButton)
+        for slot, role in enumerate(("Source", "Target")):
+            names = [f"{role} {kind} {axis}" for kind in ("Location", "Rotation") for axis in "XYZ"] + [f"{role} Scale"]
+            for name, spin in zip(names, self.transform_spins[slot]):
+                spin.valueChanged.connect(lambda _=0, n=name: self.history.touch(n, number=True))
+        for name, spin in (("Samples Per Animation", self.samples_spin), ("Tolerance Degrees", self.tolerance_spin)):
+            spin.valueChanged.connect(lambda _=0, n=name: self.history.touch(n, number=True))
+        for name, box in [("Animations From Folder", self.folder_box), ("Save Target Transform", self.save_transform_box), ("Stay in Place", self.stay_box),
+                          *((key.replace("_", " ").title(), box) for key, box in self.option_boxes.items())]:
+            box.toggled.connect(lambda _=False, n=name: self.history.touch(n))
+
+    def _settings_now(self) -> dict:
+        now = {f"transform{slot}": tuple(spin.value() for spin in spins) for slot, spins in enumerate(self.transform_spins)}
+        now.update({f"option.{key}": box.isChecked() for key, box in self.option_boxes.items()})
+        now.update({f"bones{slot}": panel.picks() for slot, panel in enumerate(self.bone_panels)})
+        now.update(folder=self.folder_box.isChecked(), save_transform=self.save_transform_box.isChecked(), stay=self.stay_box.isChecked(),
+                   samples=self.samples_spin.value(), tolerance=self.tolerance_spin.value())
+        return now
+
+    def _settings_back(self, state: dict) -> None:
+        before = self._settings_now()
+        building, self._building = self._building, True  # the retargeter is built once, below, not after every change
+        try:
+            for slot, spins in enumerate(self.transform_spins):
+                for spin, value in zip(spins, state[f"transform{slot}"]):
+                    spin.setValue(value)
+            for key, box in self.option_boxes.items():
+                box.setChecked(state[f"option.{key}"])
+            for slot, panel in enumerate(self.bone_panels):
+                panel.set_picks(state[f"bones{slot}"])
+            self.session.source_manual, self.session.target_manual = (panel.manual_bones() for panel in self.bone_panels)
+            self.save_transform_box.setChecked(state["save_transform"])
+            self.stay_box.setChecked(state["stay"])
+            self.samples_spin.setValue(state["samples"])
+            self.tolerance_spin.setValue(state["tolerance"])
+        finally:
+            self._building = building
+        self.folder_box.setChecked(state["folder"])
+        if any(before[key] != state[key] for key in state if key.startswith(("option.", "bones"))):
+            self.rebuild()
+
+    def undo(self) -> None:
+        self._history_step(self.history.undo, "Undo")
+
+    def redo(self) -> None:
+        self._history_step(self.history.redo, "Redo")
+
+    def _history_step(self, step, word: str) -> None:
+        if self._loading or self._building:
+            return
+        what = step()
+        self.write_log(f"{word}: {what}" if what else f"Nothing to {word.lower()}.")
+
+    # ---------------------------------------------------------------- reset
+    def show_reset_menu(self) -> None:
+        """What can be reset, under the Reset button. The same three choices in every program."""
+        menu = self.reset_menu = QMenu(self)
+        menu.addAction("Options Only", self.reset_options)
+        menu.addAction("Characters Only", self.start_over)
+        menu.addSeparator()
+        menu.addAction("Everything", lambda: self.start_over(options=True))
+        menu.popup(self.reset_button.mapToGlobal(self.reset_button.rect().bottomLeft()))
+
+    def reset_options(self) -> None:
+        """Every setting on the left as in a new installation: transforms, bones picked by hand and options."""
+        if self._loading or self._building:
+            return
+        fresh = Options()
+        state = {f"option.{key}": getattr(fresh, key) for key in self.option_boxes}
+        for slot in (0, 1):
+            state[f"transform{slot}"] = (0.0,) * 6 + (1.0,)
+            state[f"bones{slot}"] = (False,)
+        state.update(folder=True, save_transform=False, stay=False, samples=fresh.samples_per_animation, tolerance=fresh.tolerance_degrees)
+        with self.history.group("Reset Options"):
+            self._settings_back(state)
+        self.write_log("The options are back to their defaults. Ctrl+Z brings yours back.")
+
+    def start_over(self, options: bool = False) -> None:
+        """Empties the source and the target slot, as when the program was just started. Nothing on disk changes."""
+        if self._loading or self._building:
+            return
+        if self.session.source is not None or self.session.target is not None:
+            answer = QMessageBox.question(self, "Reset", "Remove the source and the target from the window"
+                                          + (" and put the options back to their defaults" if options else "") + "?\n\nNo file is deleted.")
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        for slot in (0, 1):
+            self.set_character(slot, None)
+        self.rebuild()
+        self.write_log("The window is empty again. Pick a source and a target character.")
+        if options:
+            self.reset_options()
+
+    def output_folder(self) -> str:
+        """Where the last export went, or where the next one is going to be offered."""
+        target = self.session.target
+        return self.settings.value("output_folder", "") or (
+            os.path.join(studio_link.outside(os.path.dirname(target.path)), "Retargeted") if target else "")
+
+    def open_output_folder(self) -> None:
+        folder = self.output_folder()
+        if folder and os.path.isdir(folder):
+            os.startfile(folder)
+        else:
+            self.status.setText("There is no output folder yet. Retarget an animation first.")
+
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle(f"One Click Retarget {__version__}")
@@ -396,8 +898,10 @@ class MainWindow(QMainWindow):
         self.cache: dict | None = None
         self.play_time = 0.0
         self.playing = True
+        self.speed, self.direction = 1.0, 1
         self._last_tick = time.perf_counter()
         self._building = False
+        self.command_bar = self.build_command_bar()
 
         # ---- left column, top: the details panel with its categories
         details = QWidget()
@@ -505,6 +1009,7 @@ class MainWindow(QMainWindow):
                 ("match_bone_directions_per_frame", "Match Bone Directions Per Frame", "Turn the bones of matching chains, frame by frame, until they point exactly like the source."),
                 ("enable_ik", "Enable IK", "IK pass that matches hand and foot positions. Bone directions match slightly less well when on. Match Chain Bone Counts and Match Bone Directions Per Frame are skipped."),
                 ("keep_feet_on_floor", "Keep Feet On Floor", "Raise or lower each animation as a whole until the target's feet come as close to the floor as the source's feet do. Skipped when IK is on. Not in the Unreal plugin."),
+                ("lock_standing_feet", "Lock Standing Feet", "While a foot of the source stands still, the target's foot stands still too: the leg bends a little for it. Skipped when IK is on. Not in the Unreal plugin."),
                 ("move_twist_and_extra_bones", "Move Twist And Extra Bones", "Twist bones and other bones outside the detected chains follow the source bone of the same name. Not in the Unreal plugin."),
             ),
             "Output": (
@@ -543,26 +1048,34 @@ class MainWindow(QMainWindow):
 
         # ---- left column, below: animation list, the two buttons, the log
         lower = QWidget()
-        lower_layout = QVBoxLayout(lower)
-        lower_layout.setContentsMargins(8, 0, 8, 8)
-        lower_layout.setSpacing(6)
+        column = QVBoxLayout(lower)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(0)
+        head = QWidget()  # a header bar with its button, as the log has
+        head.setObjectName("logHeader")
+        head.setFixedHeight(28)
+        heading_row = QHBoxLayout(head)
+        heading_row.setContentsMargins(12, 0, 8, 0)
         self.animations_heading = QLabel()
-        self.animations_heading.setObjectName("heading")
-        lower_layout.addWidget(self.animations_heading)
-        search_row = QHBoxLayout()
-        search_row.setSpacing(6)
+        self.animations_heading.setObjectName("panelTitle")
+        self.animations_heading.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)  # a long name must not widen the panel
+        heading_row.addWidget(self.animations_heading, 1)
+        column.addWidget(head)
+        lower_layout = QVBoxLayout()
+        lower_layout.setContentsMargins(8, 8, 8, 8)
+        lower_layout.setSpacing(6)
+        column.addLayout(lower_layout, 1)
         self.search_edit = QLineEdit()
         self.search_edit.setObjectName("search")
         self.search_edit.setPlaceholderText("Search Animations")
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.textChanged.connect(self.filter_animations)
-        search_row.addWidget(self.search_edit, 1)
+        lower_layout.addWidget(self.search_edit)
         add_button = QPushButton("Add Files...")
-        add_button.setObjectName("small")
+        add_button.setObjectName("logClear")
         add_button.setToolTip("Load more animations for the source character from other files with the same bone names (one BVH or FBX per animation, for example).")
         add_button.clicked.connect(self.add_animations)
-        search_row.addWidget(add_button)
-        lower_layout.addLayout(search_row)
+        heading_row.addWidget(add_button)
 
         list_box = QVBoxLayout()
         list_box.setSpacing(0)
@@ -578,31 +1091,20 @@ class MainWindow(QMainWindow):
         list_box.addWidget(self.animation_list, 1)
         lower_layout.addLayout(list_box, 3)
 
-        buttons = QHBoxLayout()
-        buttons.setSpacing(8)
-        self.export_button = QPushButton("Retarget 0 Animations...")
-        self.export_button.setObjectName("primary")
-        self.export_button.setFixedHeight(34)
-        self.export_button.clicked.connect(self.export)
-        buttons.addWidget(self.export_button, 1)
-        swap = QPushButton("Swap Source / Target")
-        swap.setFixedHeight(34)
-        swap.clicked.connect(self.swap)
-        buttons.addWidget(swap)
-        lower_layout.addLayout(buttons)
-
-        self.log = QPlainTextEdit()
-        self.log.setReadOnly(True)
-        self.log.setMinimumHeight(90)
-        self.log.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
-        lower_layout.addWidget(self.log, 2)
+        self.progress_panel = ProgressPanel()
+        self.log_panel = LogPanel()
+        self.log = self.log_panel.text
 
         left = QSplitter(Qt.Orientation.Vertical)
-        self.left_panel = left
+        self.inputs = (scroll, lower)  # locked while a file is read
         left.addWidget(scroll)
         left.addWidget(lower)
+        left.addWidget(self.progress_panel)
+        left.addWidget(self.log_panel)
         left.setChildrenCollapsible(False)
-        left.setSizes([330, 530])
+        for i, stretch in enumerate((3, 2, 0, 0)):  # the progress and the log stand at the same height in every program
+            left.setStretchFactor(i, stretch)
+        left.setSizes([360, 240, 90, 200])
 
         # ---- right column: the preview with its overlay text, and the transport bar below it
         right = QWidget()
@@ -610,6 +1112,7 @@ class MainWindow(QMainWindow):
         right_layout.setContentsMargins(0, 0, 0, 0)
         right_layout.setSpacing(0)
         self.viewport = Viewport()
+        right_layout.addWidget(self._build_view_header())
         overlay = QVBoxLayout(self.viewport)
         overlay.setContentsMargins(10, 8, 10, 8)
         overlay.setSpacing(2)
@@ -624,50 +1127,50 @@ class MainWindow(QMainWindow):
         self.status.setStyleSheet("color: #9cc8ff; background: transparent;")
         self.status.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         overlay.addWidget(self.status)
-        self.load_gauge = QProgressBar()
-        self.load_gauge.setRange(0, 100)
-        self.load_gauge.setTextVisible(False)
-        self.load_gauge.setFixedSize(320, 8)
-        self.load_gauge.setStyleSheet(GAUGE_STYLE)
-        self.load_gauge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self.load_gauge.hide()
-        overlay.addWidget(self.load_gauge, 0, Qt.AlignmentFlag.AlignLeft)
         overlay.addStretch(1)
         self.gizmo = AxisGizmo(self.viewport)
-        overlay.addWidget(self.gizmo, 0, Qt.AlignmentFlag.AlignLeft)
+        overlay.addWidget(self.gizmo, 0, Qt.AlignmentFlag.AlignRight)
+        self.viewport.on_camera_changed = self.camera_changed
+        self.viewport.on_views_changed = self.save_views
         right_layout.addWidget(self.viewport, 1)
 
         transport_bar = QWidget()
         transport_bar.setObjectName("transport")
+        transport_bar.setFixedHeight(36)  # as in every program
         transport = QHBoxLayout(transport_bar)
         transport.setContentsMargins(8, 5, 10, 5)
-        transport.setSpacing(10)
-        self.play_button = QPushButton("Pause")
-        self.play_button.setObjectName("small")
-        self.play_button.setFixedWidth(72)
-        self.play_button.clicked.connect(self.toggle_play)
+        transport.setSpacing(8)
+        self.first_button = self._transport_button("first", "First frame (Home)", lambda: self.seek(0))
+        self.back_button = self._transport_button("back", "One frame back (Left)", lambda: self.step(-1))
+        self.reverse_button = self._transport_button("reverse", "Play backwards / pause", lambda: self.toggle_play(-1))
+        self.play_button = self._transport_button("pause", "Play / pause (Space)", lambda: self.toggle_play(1))
+        self.next_button = self._transport_button("next", "One frame on (Right)", lambda: self.step(1))
+        self.last_button = self._transport_button("last", "Last frame (End)", lambda: self.seek(10 ** 9))
         self.pose_button = QPushButton("Reference Pose")
         self.pose_button.setObjectName("small")
         self.pose_button.setToolTip("Stop the animation and stand both characters in their reference pose (T-pose). Click an animation in the list to play it again.")
         self.pose_button.clicked.connect(self.show_reference_pose)
         self.animation_label = QLabel("")
-        self.animation_label.setMinimumWidth(120)
-        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.animation_label.hide()  # no name, no gap
+        self.animation_label.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+        self.slider = TimelineSlider(Qt.Orientation.Horizontal)
         self.slider.setRange(0, 0)
         self.slider.sliderMoved.connect(self.scrub)
         self.slider.sliderPressed.connect(lambda: self.scrub(self.slider.value()))
-        self.frame_label = QLabel("0.00 / 0.00 s")
-        self.frame_label.setMinimumWidth(92)
+        self.frame_label = QLabel("0 / 0     0.00 s")
+        self.frame_label.setMinimumWidth(150)
         self.frame_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.bones_box = QCheckBox("Bones")
-        self.bones_box.setToolTip("Draw the skeletons as lines (source orange, target blue).")
-        self.bones_box.setChecked(True)
-        self.bones_box.toggled.connect(self.view_changed)
-        self.mesh_box = QCheckBox("Mesh")
-        self.mesh_box.setToolTip("Draw the characters' meshes, when their files have one.")
-        self.mesh_box.setChecked(True)
-        self.mesh_box.toggled.connect(self.view_changed)
-        for widget in (self.play_button, self.pose_button, self.animation_label, self.slider, self.frame_label, self.bones_box, self.mesh_box):
+        self.speed_combo = QComboBox()
+        for label, _ in SPEEDS:
+            self.speed_combo.addItem(label)
+        self.speed_combo.setCurrentText("1x")
+        self.speed_combo.setToolTip("Playback speed")
+        self.speed_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.speed_combo.currentIndexChanged.connect(lambda i: setattr(self, "speed", SPEEDS[i][1]))
+        self.loop_box = QCheckBox("Loop")
+        self.loop_box.setChecked(True)
+        for widget in (self.first_button, self.back_button, self.reverse_button, self.play_button, self.next_button, self.last_button,
+                       self.pose_button, self.animation_label, self.slider, self.frame_label, self.speed_combo, self.loop_box):
             transport.addWidget(widget, 1 if widget is self.slider else 0)
         right_layout.addWidget(transport_bar)
 
@@ -677,15 +1180,27 @@ class MainWindow(QMainWindow):
         splitter.setChildrenCollapsible(False)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
-        splitter.setSizes([540, 860])
-        self.setCentralWidget(splitter)
+        splitter.setSizes([500, 900])  # the panel is as wide in every program
+        central = QWidget()
+        central_layout = QVBoxLayout(central)
+        central_layout.setContentsMargins(0, 0, 0, 0)
+        central_layout.setSpacing(0)
+        central_layout.addWidget(self.command_bar)
+        central_layout.addWidget(splitter, 1)
+        self.setCentralWidget(central)
+        self._build_shortcuts()
+        self._build_history()
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(16)
+        if studio_link.active():
+            self.studio_timer = QTimer(self)
+            self.studio_timer.timeout.connect(self.open_from_studio)
+            self.studio_timer.start(250)
 
         self.update_animations_heading()
-        self.write_log("Left drag: orbit.  Right drag: pan.  Wheel: zoom.  Double click: reset the view.")
+        self.write_log("Left drag: orbit.  Right drag: pan.  Wheel: zoom.  Double click: reset the view.  Ctrl+Z / Ctrl+Shift+Z: undo / redo a setting.")
         if not find_blender():
             self.write_log("The FBX converter was not found: FBX files cannot be read or written (glTF, GLB and BVH work). See the README.")
 
@@ -704,8 +1219,6 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ log
 
     def write_log(self, text: str) -> None:
-        cursor = self.log.textCursor()
-        cursor.movePosition(QTextCursor.MoveOperation.End)
         for line in text.splitlines() or [""]:
             style = QTextCharFormat()
             stripped = line.strip()
@@ -715,9 +1228,8 @@ class MainWindow(QMainWindow):
                 style.setForeground(QColor("#f0a030"))
             elif stripped.startswith("VERDICT"):
                 style.setForeground(QColor("#5ec26a"))
-            cursor.insertText(line + "\n", style)
-        self.log.setTextCursor(cursor)
-        self.log.ensureCursorVisible()
+            if stripped:
+                self.log_panel.add(line, style)
 
     # ------------------------------------------------------------ characters
 
@@ -749,24 +1261,27 @@ class MainWindow(QMainWindow):
         expected = self._clock.expected(path)
         started = time.perf_counter()
         self._loading = True
-        self.left_panel.setEnabled(False)
-        self.load_gauge.setValue(0)
-        self.load_gauge.show()
+        for part in self.inputs:
+            part.setEnabled(False)
+        self.progress_panel.bar.setValue(0)
         thread = threading.Thread(target=work, daemon=True)
         thread.start()
         try:
             while thread.is_alive():
                 seconds = time.perf_counter() - started
-                self.status.setText(
-                    (f"Converting {role.lower()} '{name}' (FBX)..." if through_blender else f"Loading {role.lower()} '{name}'...") + f"   {seconds:.0f} s"
+                self.progress_panel.say(
+                    (f"Converting {role.lower()} '{name}' (FBX)…" if through_blender else f"Loading {role.lower()} '{name}'…") + f"  ({seconds:.0f} s)"
                 )
-                self.load_gauge.setValue(LoadClock.percent(started, expected))
+                self.progress_panel.bar.setValue(10 * LoadClock.percent(started, expected))
                 QApplication.processEvents()
                 thread.join(0.01)
         finally:
             self._loading = False
-            self.left_panel.setEnabled(True)
-            self.load_gauge.hide()
+            for part in self.inputs:
+                part.setEnabled(True)
+            loaded = "character" in result
+            self.progress_panel.bar.setValue(0)
+            self.progress_panel.say("Ready" if loaded else f"'{name}' could not be loaded. See the log.", "ready" if loaded else "error")
         self._clock.learn(path, not through_blender, time.perf_counter() - started)
         if self._closed:
             return
@@ -945,9 +1460,18 @@ class MainWindow(QMainWindow):
         self.path_edits[slot].setText(character.path if character else "")
         self.clear_buttons[slot].setEnabled(character is not None)
         self.bone_panels[slot].set_bone_names(character.skeleton.names if character else [])
+        self.history.rebase(f"bones{slot}")  # picks made for another character mean nothing to this one
         self.viewport.set_character(slot, character)
         if slot == 0:
             self.refresh_animation_list()
+
+    def open_from_studio(self) -> None:
+        """Opens what was picked in Actorsmith Studio's lists: a motion as the source, a character as the target."""
+        if self._loading or self._building or QApplication.activeModalWidget() is not None:
+            return
+        wanted = studio_link.receive()
+        if wanted:
+            self.load(0 if wanted[0] == "motion" else 1, wanted[1])
 
     def clear_character(self, slot: int) -> None:
         """Empties the source or the target slot. Nothing on disk changes."""
@@ -982,11 +1506,14 @@ class MainWindow(QMainWindow):
         self.cache = None
         # A freshly loaded character stands in its reference pose; an animation plays once it is clicked in the list.
         row = next((i for i, animation in enumerate(source.animations) if animation.name == keep), -1) if source and keep else -1
+        if row < 0 and source and len(source.animations) == 1:
+            row = 0  # nothing to choose: it is selected, so it can be retargeted right away
         if row >= 0:
             self.animation_list.setCurrentRow(row)
         else:
             self.animation_list.setCurrentRow(-1)
             self.animation_label.setText("")
+            self.animation_label.hide()
             self.play_time = 0.0
         self.update_export_button()
 
@@ -996,6 +1523,7 @@ class MainWindow(QMainWindow):
         scan = self._scan
         reading = f"   Reading the folder: {scan['done']} of {scan['total']} files..." if scan else ""
         self.animations_heading.setText(f"Animations of {name}   (click one to play it, select the ones to retarget){reading}")
+        self.animations_heading.setToolTip(self.animations_heading.text())
 
     def filter_animations(self) -> None:
         """The search box: animations whose name does not contain the text are hidden (and not retargeted)."""
@@ -1063,6 +1591,7 @@ class MainWindow(QMainWindow):
             self.session.source_manual = manual
         else:
             self.session.target_manual = manual
+        self.history.touch(f"{panel.role} Bones")
         self.rebuild()
 
     def rebuild(self) -> None:
@@ -1117,9 +1646,7 @@ class MainWindow(QMainWindow):
             both = session.source is not None and session.target is not None
             offset = (-0.5 if slot == 0 else 0.5) * SPACING if both else 0.0
             self.viewport.set_layout(slot, scale, offset, centre_x, pelvis, positions[pelvis] if pelvis >= 0 else np.zeros(3))
-        self.viewport.show_mesh = self.mesh_box.isChecked()
-        self.viewport.show_bones = self.bones_box.isChecked()
-        self.viewport.stay_in_place = self.stay_box.isChecked()
+        self.view_changed()
 
     # ------------------------------------------------------------- playback
 
@@ -1128,6 +1655,7 @@ class MainWindow(QMainWindow):
         self.current = source.animations[row] if source and 0 <= row < len(source.animations) else None
         self.play_time = 0.0
         self.animation_label.setText(self.current.name if self.current else "")
+        self.animation_label.setVisible(self.current is not None)
         self.prepare_animation()
 
     def show_reference_pose(self) -> None:
@@ -1152,7 +1680,7 @@ class MainWindow(QMainWindow):
                 pose_r = session.retargeter.source_pose_r if session.retargeter else source.skeleton.ref_r
                 t, r, s = source.skeleton.ref_t[None], pose_r[None], source.skeleton.ref_s[None]
             if session.retargeter is not None:
-                result = session.retargeter.retarget(t, r, s)
+                result = session.retargeter.retarget(t, r, s, animation.fps if animation is not None and animation.fps > 0 else 30.0)
                 cache["source"] = (result["source_pos"], result["source_rot"], result["source_scale"])
                 frames = result["pos"].shape[0]
                 cache["target"] = (result["pos"], result["rot"], np.broadcast_to(session.retargeter.target_pose_scale, (frames,) + session.retargeter.target_pose_scale.shape))
@@ -1162,6 +1690,8 @@ class MainWindow(QMainWindow):
             pos, rot, scale = forward_kinematics(target.skeleton, target.skeleton.ref_r)
             cache["target"] = (pos[None], rot[None], scale[None])
         self.cache = cache
+        for slot, key in enumerate(("source", "target")):
+            self.viewport.set_trail(slot, cache[key][0] if key in cache else None)
         frames = animation.num_frames if animation is not None else 1
         self.slider.setRange(0, max(frames - 1, 0))
         self.show_frame(self.current_frame())
@@ -1178,15 +1708,14 @@ class MainWindow(QMainWindow):
             if key in self.cache:
                 pos, rot, scale = self.cache[key]
                 index = min(frame, pos.shape[0] - 1)
-                self.viewport.set_pose(slot, pos[index], rot[index], scale[index])
+                self.viewport.set_pose(slot, pos[index], rot[index], scale[index], index)
         total = self.current.num_frames if self.current else 1
         if not self.slider.isSliderDown():
             self.slider.blockSignals(True)
             self.slider.setValue(frame)
             self.slider.blockSignals(False)
         fps = self.current.fps if self.current and self.current.fps > 0 else 30.0
-        self.frame_label.setText(f"{frame / fps:.2f} / {max(total - 1, 0) / fps:.2f} s")
-        self.frame_label.setToolTip(f"Frame {frame + 1} of {total}")
+        self.frame_label.setText(f"{frame + 1} / {total}    {frame / fps:5.2f} s")
 
     def tick(self) -> None:
         now = time.perf_counter()
@@ -1197,12 +1726,39 @@ class MainWindow(QMainWindow):
         if not self.playing or self.current is None or self.current.num_frames < 2 or self.slider.isSliderDown():
             return
         length = self.current.num_frames / self.current.fps
-        self.play_time = (self.play_time + elapsed) % length
+        self.play_time += min(elapsed, 0.5) * self.speed * self.direction
+        if not 0.0 <= self.play_time < length:
+            if self.loop_box.isChecked():
+                self.play_time %= length
+            else:
+                self.seek(self.current.num_frames - 1 if self.direction > 0 else 0)
+                self.toggle_play(self.direction)
+                return
         self.show_frame(self.current_frame())
 
-    def toggle_play(self) -> None:
-        self.playing = not self.playing
-        self.play_button.setText("Pause" if self.playing else "Play")
+    def toggle_play(self, direction: int = 1) -> None:
+        """Play in a direction (1 forward, -1 backwards); the button of the direction that is playing pauses."""
+        if self.playing and direction == self.direction:
+            self.playing = False
+        else:
+            self.playing, self.direction = True, direction
+            if self.current is not None and not self.loop_box.isChecked():  # at the end: start over
+                last = self.current.num_frames - 1
+                if direction > 0 and self.current_frame() >= last:
+                    self.play_time = 0.0
+                elif direction < 0 and self.current_frame() <= 0:
+                    self.play_time = last / self.current.fps
+        self.play_button.setIcon(transport_icon("pause" if self.playing and self.direction > 0 else "play"))
+        self.reverse_button.setIcon(transport_icon("pause" if self.playing and self.direction < 0 else "reverse"))
+
+    def seek(self, frame: int) -> None:
+        if self.current is not None:
+            self.scrub(max(0, min(frame, self.current.num_frames - 1)))
+
+    def step(self, delta: int) -> None:
+        if self.playing:
+            self.toggle_play(self.direction)
+        self.seek(self.current_frame() + delta)
 
     def scrub(self, frame: int) -> None:
         if self.current is not None:
@@ -1213,6 +1769,14 @@ class MainWindow(QMainWindow):
         self.viewport.stay_in_place = self.stay_box.isChecked()
         self.viewport.show_bones = self.bones_box.isChecked()
         self.viewport.show_mesh = self.mesh_box.isChecked()
+        self.viewport.show_grid = self.grid_box.isChecked()
+        self.viewport.show_trail = self.trail_box.isChecked()
+        self.viewport.set_follow(self.follow_box.isChecked())
+        layout = self.view_layout.currentData()
+        if self.viewport.layout != layout:
+            self.viewport.set_view_layout(layout)
+        self.settings.setValue("view_follow", "true" if self.follow_box.isChecked() else "false")
+        self.settings.setValue("view_layout", layout)
         self.viewport.update()
 
     # --------------------------------------------------------------- export
@@ -1235,7 +1799,7 @@ class MainWindow(QMainWindow):
         if not animations or session.retargeter is None:
             return
         options = session.options
-        folder = self.settings.value("output_folder", "") or os.path.join(os.path.dirname(session.target.path), "Retargeted")
+        folder = self.output_folder()
         write_format = default_write_format(session.target)
         if write_format == "fbx" and not find_blender():
             write_format = "glb"
@@ -1298,6 +1862,8 @@ class MainWindow(QMainWindow):
                 fraction = (state["done"] + min(0.9, running / (running + 6.0))) / state["total"]
                 shown = max(shown, min(fraction, 1.0))
                 progress.setValue(int(shown * 1000))
+                self.progress_panel.bar.setValue(int(shown * 1000))
+                self.progress_panel.say(f"{state['text']}  ({time.perf_counter() - started:.0f} s)")
                 progress.setLabelText(f"{state['text']}\nStep {min(state['done'] + 1, state['total'])} of {state['total']}   -   {time.perf_counter() - started:.0f} s")
                 QApplication.processEvents()
                 worker.join(0.03)
@@ -1322,6 +1888,9 @@ class MainWindow(QMainWindow):
             self._building = False
             progress.close()
             self.playing = was_playing
+            ok = state["report"] is not None and state["report"].success
+            self.progress_panel.bar.setValue(1000 if ok else 0)
+            self.progress_panel.say(f"Done  ({time.perf_counter() - started:.0f} s)" if ok else "The export failed. See the log.", "ok" if ok else "error")
 
 
 def run(paths: list[str] | None = None, screenshot: str | None = None) -> int:

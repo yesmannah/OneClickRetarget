@@ -130,7 +130,8 @@ def add_animation_file(character: Character, path: str) -> list[str]:
 
 
 def sibling_files(path: str, extensions: tuple[str, ...], skip: tuple[str, ...] = ()) -> list[str]:
-    """The other readable files in the folder of path, sorted by name."""
+    """The other readable files in the folder of path, sorted by name. Of the .npz files only the motions: a take folder
+    of Vivo VideoMocap also holds its working data in that format."""
     folder = os.path.dirname(os.path.abspath(path))
     skipped = {os.path.normcase(os.path.abspath(item)) for item in (path, *skip) if item}
     try:
@@ -140,7 +141,7 @@ def sibling_files(path: str, extensions: tuple[str, ...], skip: tuple[str, ...] 
     return [
         os.path.join(folder, name)
         for name in names
-        if name.lower().endswith(extensions) and os.path.isfile(os.path.join(folder, name)) and os.path.normcase(os.path.join(folder, name)) not in skipped
+        if name.lower().endswith(extensions) and (not name.lower().endswith(".npz") or name.lower().endswith(".motion.npz")) and os.path.isfile(os.path.join(folder, name)) and os.path.normcase(os.path.join(folder, name)) not in skipped
     ]
 
 
@@ -192,7 +193,7 @@ class Session:
     def retarget_animation(self, animation: Animation, name: str | None = None) -> tuple[Animation, float]:
         """Returns the animation for the target and the largest per-frame direction correction in degrees."""
         assert self.retargeter is not None
-        result = self.retargeter.retarget(animation.t, animation.r, animation.s)
+        result = self.retargeter.retarget(animation.t, animation.r, animation.s, animation.fps)
         return Animation(name or animation.name, animation.fps, result["t"], result["r"], result["s"]), float(result["largest_correction"])
 
     def _check_transform_in_file(self, reloaded: Character, read_back: Animation, wanted: Animation, report: Report) -> None:
