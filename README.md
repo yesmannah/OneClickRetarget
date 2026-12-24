@@ -2,8 +2,8 @@
 
 > **Download the program (Windows)** from the [Releases](https://github.com/yesmannah/OneClickRetarget/releases/latest) page, one of the two:
 >
-> - [OneClickRetarget-1.0.1-Setup.exe](https://github.com/yesmannah/OneClickRetarget/releases/latest/download/OneClickRetarget-1.0.1-Setup.exe): installs the program for your Windows account (no administrator rights needed), with a Start menu and a desktop shortcut; remove it again from "Installed apps".
-> - [OneClickRetarget-1.0.1-win64.zip](https://github.com/yesmannah/OneClickRetarget/releases/latest/download/OneClickRetarget-1.0.1-win64.zip): no installation. Unpack the whole folder and start `OneClickRetarget.exe`.
+> - [OneClickRetarget-1.1.0-Setup.exe](https://github.com/yesmannah/OneClickRetarget/releases/latest/download/OneClickRetarget-1.1.0-Setup.exe): installs the program for your Windows account (no administrator rights needed), with a Start menu and a desktop shortcut; remove it again from "Installed apps".
+> - [OneClickRetarget-1.1.0-win64.zip](https://github.com/yesmannah/OneClickRetarget/releases/latest/download/OneClickRetarget-1.1.0-win64.zip): no installation. Unpack the whole folder and start `OneClickRetarget.exe`.
 >
 > The green **Code > Download ZIP** button gives you the source code only: there is no `.exe` in it.
 
